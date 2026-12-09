@@ -1,3 +1,10 @@
+import type { IncomingMessage } from "node:http";
+import { isIP, type createConnection } from "node:net";
+import {
+  connect as tlsConnect,
+  type ConnectionOptions,
+  type TLSSocket,
+} from "node:tls";
 import { WebSocket as NodeWebSocket } from "ws";
 import {
   PROTOCOL_VERSION,
@@ -12,7 +19,8 @@ import {
 } from "@bb/tunnel-client";
 import type { PluginLogger } from "@get-bb/plugin-sdk";
 import { deriveConnectBaseUrl } from "@bb/connect-client";
-import type { Account, SharedCredential } from "./account-client.js";
+import type { SharedCredential } from "bb-plugin-bb-account/src/client.js";
+import type { Account } from "bb-plugin-bb-account/src/schemas.js";
 import {
   ShareRegistry,
   shareLoopbackHost,
@@ -42,6 +50,7 @@ interface ConnectTunnelOptions {
   defaultBaseUrl: string;
   enabled: boolean;
   getLoopbackBaseUrl: () => string;
+  getTunnelMarker: () => { header: string; value: string };
   log: PluginLogger;
   onStatusChange?: (status: ConnectStatus) => void;
 }
@@ -310,6 +319,7 @@ export class ConnectTunnel {
 
   private resolveStreamOrigin(target: string | undefined): StreamOriginResult {
     if (target === undefined) {
+      const marker = this.options.getTunnelMarker();
       return {
         kind: "ok",
         resolved: {
@@ -317,6 +327,7 @@ export class ConnectTunnel {
           publicOrigin: this.identity
             ? new URL(this.identity.serverUrl).origin
             : this.options.getLoopbackBaseUrl(),
+          headers: { [marker.header]: marker.value },
         },
       };
     }
@@ -423,11 +434,23 @@ export class ConnectTunnel {
     this.options.log.info(
       `tunnel connecting to ${tunnelUrl} (origin ${this.options.getLoopbackBaseUrl()})`,
     );
+    const dialStartedAt = Date.now();
+    const diagnostics: DialDiagnostics = {
+      lookupMs: null,
+      connectMs: null,
+      tlsMs: null,
+      upgradeMs: null,
+      ray: null,
+      colo: null,
+    };
     let tunnel: NodeWebSocket;
     try {
       tunnel = new NodeWebSocket(tunnelUrl, {
         headers: { authorization: `Bearer ${credential}` },
         handshakeTimeout: TUNNEL_HANDSHAKE_TIMEOUT_MS,
+        createConnection: tunnelUrl.startsWith("wss:")
+          ? timedTlsConnection(dialStartedAt, diagnostics)
+          : undefined,
       });
     } catch (error) {
       this.lastError = `cannot dial ${tunnelUrl}: ${
@@ -438,6 +461,10 @@ export class ConnectTunnel {
     }
     this.tunnel = tunnel;
     let connectedAt = 0;
+    let transportError: {
+      message: string;
+      code: string | number | null;
+    } | null = null;
     let retryScheduled = false;
     let handshakeDeadline: ReturnType<typeof setTimeout> | undefined;
     const isCurrent = () =>
@@ -461,11 +488,19 @@ export class ConnectTunnel {
     handshakeDeadline = setTimeout(() => {
       if (!isCurrent()) return;
       this.lastError = `can't reach ${connectApexHost(identity)} — handshake timed out`;
-      retry(this.lastError);
+      retry(`${this.lastError} ${JSON.stringify(diagnostics)}`);
       tunnel.terminate();
     }, TUNNEL_HANDSHAKE_TIMEOUT_MS);
     handshakeDeadline.unref?.();
 
+    tunnel.on("upgrade", (response: IncomingMessage) => {
+      diagnostics.upgradeMs = Date.now() - dialStartedAt;
+      const ray = response.headers["cf-ray"];
+      if (typeof ray === "string") {
+        diagnostics.ray = ray;
+        diagnostics.colo = ray.split("-").at(-1) ?? null;
+      }
+    });
     tunnel.on("open", () => {
       if (!isCurrent()) return;
       clearTimeout(handshakeDeadline);
@@ -473,7 +508,7 @@ export class ConnectTunnel {
       this.connected = true;
       this.lastError = null;
       this.nextRetryAt = null;
-      this.options.log.info("tunnel connected");
+      this.options.log.info(`tunnel connected ${JSON.stringify(diagnostics)}`);
       this.session = new TunnelSession({
         tunnel,
         log: this.options.log,
@@ -503,24 +538,84 @@ export class ConnectTunnel {
     });
     tunnel.on("error", (e: Error) => {
       if (!isCurrent()) return;
+      const code = "code" in e ? e.code : null;
+      transportError = {
+        message: e.message,
+        code:
+          typeof code === "string" || typeof code === "number" ? code : null,
+      };
       this.lastError = humanizeTransportError(e, connectApexHost(identity));
     });
     tunnel.on("close", (code: number, reason: Buffer) => {
+      if (!isCurrent()) return;
+      const now = Date.now();
+      const lastHeartbeatAckAt = this.session?.lastHeartbeatAckAt ?? null;
+      const detail = `tunnel closed (code ${code}${reason.length > 0 ? `, ${reason.toString()}` : ""}) ${JSON.stringify(
+        {
+          transportError,
+          connectedDurationMs: connectedAt
+            ? Math.max(0, now - connectedAt)
+            : null,
+          lastHeartbeatAckAgeMs:
+            lastHeartbeatAckAt === null
+              ? null
+              : Math.max(0, now - lastHeartbeatAckAt),
+          colo: diagnostics.colo,
+          ray: diagnostics.ray,
+          traffic: this.session?.snapshot(now) ?? null,
+        },
+      )}`;
       if (
         code === TUNNEL_CLEAN_CLOSE_CODE &&
         reason.toString() === TUNNEL_REPLACED_CLOSE_REASON
       ) {
-        if (!isCurrent()) return;
         this.lastError =
           "another bb connected with this server's identity and took over bb connect";
-        retry(this.lastError, TUNNEL_REPLACED_RETRY_MS);
+        retry(`${detail}; ${this.lastError}`, TUNNEL_REPLACED_RETRY_MS);
         return;
       }
-      retry(
-        `tunnel closed (code ${code}${reason.length > 0 ? `, ${reason.toString()}` : ""})`,
-      );
+      retry(detail);
     });
   }
+}
+
+interface DialDiagnostics {
+  lookupMs: number | null;
+  connectMs: number | null;
+  tlsMs: number | null;
+  upgradeMs: number | null;
+  ray: string | null;
+  colo: string | null;
+}
+
+function timedTlsConnection(
+  startedAt: number,
+  diagnostics: DialDiagnostics,
+): typeof createConnection {
+  const connect = (options: ConnectionOptions): TLSSocket => {
+    const host = options.host ?? "";
+    const socket = tlsConnect({
+      ...options,
+      path: undefined,
+      servername:
+        options.servername === undefined
+          ? isIP(host)
+            ? ""
+            : host
+          : options.servername,
+    });
+    socket.once("lookup", () => {
+      diagnostics.lookupMs = Date.now() - startedAt;
+    });
+    socket.once("connect", () => {
+      diagnostics.connectMs = Date.now() - startedAt;
+    });
+    socket.once("secureConnect", () => {
+      diagnostics.tlsMs = Date.now() - startedAt;
+    });
+    return socket;
+  };
+  return connect as typeof createConnection;
 }
 
 function connectApexHost(identity: ConnectIdentity): string {

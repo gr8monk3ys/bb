@@ -36,9 +36,10 @@ import {
   SettingsRow,
   SettingsRowList,
   SettingsSection,
-} from "@/components/ui/settings-section";
+} from "@bb/shared-ui/settings-section";
 import { appToast } from "@/components/ui/app-toast";
 import { MachineRenameDialog } from "@/components/settings/MachineRenameDialog";
+import { MachineTypeSettings } from "@/components/settings/MachineTypeSettings";
 import {
   useRenameHost,
   useResumeHost,
@@ -70,10 +71,7 @@ import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
 import { formatRelativeTime } from "@/lib/relative-time";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
 import { getProviderIconInfo } from "@/lib/provider-icon";
-import {
-  getSettingsProjectRoutePath,
-  getSettingsRoutePath,
-} from "@/lib/route-paths";
+import { getSettingsTargetPath } from "@/components/settings/settings-sections";
 
 const PERMISSION_LIMIT_DESCRIPTION =
   "Highest permission mode any thread on the selected machine may run with. Threads that ask for more resolve down to it, and a provider that supports nothing this low can't run here.";
@@ -82,6 +80,7 @@ const PLATFORM_LABELS: Record<HostPlatform, string | null> = {
   darwin: "macOS",
   linux: "Linux",
   wsl: "WSL",
+  win32: "Windows",
   unknown: null,
 };
 
@@ -207,7 +206,7 @@ export function MachineSettingsHeader({
   return (
     <div className="space-y-3">
       <Link
-        to={getSettingsRoutePath("machines")}
+        to={getSettingsTargetPath({ section: "machines" })}
         className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
       >
         <Icon name="ChevronLeft" className="size-3.5" />
@@ -261,6 +260,7 @@ export function MachineSettingsHeader({
 export function MachineSettingsView() {
   const { hostId } = useParams<{ hostId: string }>();
   const navigate = useNavigate();
+  const [openedAt] = useState(Date.now);
   const hostsQuery = useHosts();
   const { providers: machineProviders } = useSystemMachineProviders();
   const systemConfig = useSystemConfig();
@@ -340,7 +340,7 @@ export function MachineSettingsView() {
     });
   }, [machine?.providerStatus, providerRoster]);
 
-  const now = Date.now();
+  const now = Math.max(openedAt, hostsQuery.dataUpdatedAt);
   const platformLabel =
     host !== null &&
     host.id === localDaemonHostId &&
@@ -365,7 +365,7 @@ export function MachineSettingsView() {
       <PageShell contentClassName="pt-4 md:pt-5">
         <div className="mx-auto w-full max-w-3xl space-y-3">
           <Link
-            to={getSettingsRoutePath("machines")}
+            to={getSettingsTargetPath({ section: "machines" })}
             className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
           >
             <Icon name="ChevronLeft" className="size-3.5" />
@@ -419,6 +419,10 @@ export function MachineSettingsView() {
           onMoveServerHere={() => setMoveServerOpen(true)}
         />
 
+        {host.type === "persistent" ? (
+          <MachineTypeSettings host={host} />
+        ) : null}
+
         <SettingsSection
           title="Permission limit"
           description={PERMISSION_LIMIT_DESCRIPTION}
@@ -454,7 +458,7 @@ export function MachineSettingsView() {
               ) : (
                 <>
                   {installedProviders.length > 0 ? (
-                    <span className="flex min-w-0 flex-wrap items-center justify-start gap-x-3 gap-y-1 sm:justify-end">
+                    <span className="flex min-w-0 flex-wrap items-center justify-start gap-x-3 gap-y-1 @min-[36rem]/settings:justify-end">
                       {installedProviders.map((entry) => (
                         <span
                           key={entry.providerId}
@@ -489,7 +493,7 @@ export function MachineSettingsView() {
                   )}
                   {updateIssueCount > 0 ? (
                     <Link
-                      to={getSettingsRoutePath("updates")}
+                      to={getSettingsTargetPath({ section: "updates" })}
                       className="shrink-0 rounded outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                     >
                       <Pill
@@ -518,7 +522,7 @@ export function MachineSettingsView() {
                     <span key={project.id}>
                       {index > 0 ? " · " : ""}
                       <Link
-                        to={getSettingsProjectRoutePath(project.id)}
+                        to={getSettingsTargetPath({ projectId: project.id })}
                         className="hover:text-foreground"
                       >
                         {project.name}
@@ -607,7 +611,9 @@ export function MachineSettingsView() {
       <MachineRemoveDialog
         target={removeOpen ? host : null}
         onOpenChange={setRemoveOpen}
-        onRemoved={() => navigate(getSettingsRoutePath("machines"))}
+        onRemoved={() =>
+          void navigate(getSettingsTargetPath({ section: "machines" }))
+        }
       />
 
       <MachineReconnectDialog

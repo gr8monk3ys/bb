@@ -4,6 +4,7 @@ import {
   createQueuedThreadMessageId,
   createThreadSection,
   deleteQueuedThreadMessage,
+  deleteThreadEventSuffixInTransaction,
   environments,
   events,
   getEnvironment,
@@ -33,15 +34,20 @@ import {
   threadSectionSchema,
   threadConversationOutlineResponseSchema,
   threadQueuedMessageListResponseSchema,
-  threadStorageLocationResponseSchema,
   threadTimelineResponseSchema,
   threadWithIncludesResponseSchema,
   timelineTurnSummaryDetailsResponseSchema,
   uploadedPromptAttachmentSchema,
 } from "@bb/server-contract";
+import { createBbSdk } from "@bb/sdk/core";
+import { createHttpTransport } from "@bb/sdk/node";
 import { renderTemplate } from "@bb/templates";
 import { z } from "zod";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+  recordStatementExecutionsAsync,
+  startStatementRecording,
+} from "../helpers/statement-executions.js";
 import type { TelemetryService } from "../../src/services/system/telemetry.js";
 import {
   reportNextEnvironmentAttachSuccess,
@@ -52,6 +58,7 @@ import {
 import {
   registerHostRpcResponder,
   type HostRpcHandlerResult,
+  EMPTY_WORKSPACE_AGENT_CONTEXT,
 } from "../helpers/host-rpc.js";
 import { readJson } from "../helpers/json.js";
 import { textInput } from "../helpers/prompt-input.js";
@@ -67,6 +74,7 @@ import {
   seedThreadFixture,
   seedThreadIdentity,
   seedThreadRuntimeState,
+  seedTurnStarted,
 } from "../helpers/seed.js";
 import { installFakeEnvironmentProvider } from "../helpers/environment-provider.js";
 import { withTestHarness } from "../helpers/test-app.js";
@@ -372,6 +380,42 @@ describe("public thread data routes", () => {
       expect(listed.map((thread) => thread.id).sort()).toEqual(
         [onFirst.id, onSecond.id].sort(),
       );
+    });
+  });
+
+  it("lists only the requested thread IDs, treats an empty list as no threads and caps the list", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const first = seedThread(harness.deps, { projectId: project.id });
+      const second = seedThread(harness.deps, { projectId: project.id });
+      seedThread(harness.deps, { projectId: project.id });
+      const list = async (threadIds: string) => {
+        const response = await harness.app.request(
+          `/api/v1/threads?threadIds=${threadIds}`,
+        );
+        expect(response.status).toBe(200);
+        return z
+          .array(threadSchema)
+          .parse(await readJson(response))
+          .map((thread) => thread.id)
+          .sort();
+      };
+
+      await expect(
+        list(`${first.id},thr_unknown,${second.id}`),
+      ).resolves.toEqual([first.id, second.id].sort());
+      await expect(list("")).resolves.toEqual([]);
+      const tooMany = await harness.app.request(
+        `/api/v1/threads?threadIds=${Array.from({ length: 201 }, (_, index) => `thr_${index}`).join(",")}`,
+      );
+      expect(tooMany.status).toBe(400);
+      const blank = await harness.app.request(
+        `/api/v1/threads?threadIds=${first.id},,${second.id}`,
+      );
+      expect(blank.status).toBe(400);
     });
   });
 
@@ -707,7 +751,7 @@ describe("public thread data routes", () => {
       const timeline = threadTimelineResponseSchema.parse(
         await readJson(timelineResponse),
       );
-      expect(timeline.timelinePage.hasOlderRows).toBe(true);
+      expect(timeline.timelinePage.olderCursor).not.toBeNull();
       const windowedConversationIds = timeline.rows
         .filter((row) => row.kind === "conversation")
         .map((row) => row.id);
@@ -738,26 +782,25 @@ describe("public thread data routes", () => {
         "Third question",
         "Third question — answered.",
       ]);
+      for (const role of ["user", "assistant"] as const) {
+        const roleResponse = await harness.app.request(
+          `/api/v1/threads/${thread.id}/conversation-outline?role=${role}`,
+        );
+        expect(roleResponse.status).toBe(200);
+        expect(
+          threadConversationOutlineResponseSchema.parse(
+            await readJson(roleResponse),
+          ),
+        ).toEqual({
+          items: outline.items.filter((item) => item.role === role),
+          maxSeq: outline.maxSeq,
+        });
+      }
 
       const outlineIds = new Set(outline.items.map((item) => item.id));
       for (const id of windowedConversationIds) {
         expect(outlineIds.has(id)).toBe(true);
       }
-    });
-  });
-
-  it("returns an empty conversation outline for a thread with no events", async () => {
-    await withTestHarness(async (harness) => {
-      const { thread } = seedThreadFixture(harness);
-
-      const response = await harness.app.request(
-        `/api/v1/threads/${thread.id}/conversation-outline`,
-      );
-      expect(response.status).toBe(200);
-      await expect(readJson(response)).resolves.toEqual({
-        items: [],
-        maxSeq: 0,
-      });
     });
   });
 
@@ -772,16 +815,15 @@ describe("public thread data routes", () => {
         scope: threadScope(),
         data: { text: "Visible response" },
       });
-      const prepareSpy = vi.spyOn(harness.db.$client, "prepare");
+      const recording = startStatementRecording(harness.db.$client);
+      onTestFinished(() => recording.stop());
       const countFullOutlineQueries = () =>
-        prepareSpy.mock.calls.filter(([source]) => {
-          return (
-            typeof source === "string" &&
-            source.includes('"created_at"') &&
-            source.includes('"data"') &&
-            source.includes("union all")
-          );
-        }).length;
+        recording.executions.filter(
+          ({ sql }) =>
+            sql.includes('"created_at"') &&
+            sql.includes('"data"') &&
+            sql.includes("union all"),
+        ).length;
 
       const firstResponse = await harness.app.request(
         `/api/v1/threads/${thread.id}/conversation-outline`,
@@ -846,6 +888,79 @@ describe("public thread data routes", () => {
         "New visible response",
       ]);
       expect(countFullOutlineQueries()).toBe(2);
+      harness.db.transaction((tx) =>
+        deleteThreadEventSuffixInTransaction(tx, {
+          threadId: thread.id,
+          cutoffSequence: 3,
+          oldMaxSequence: 3,
+        }),
+      );
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        sequence: 3,
+        type: "system/manager/user_message",
+        scope: threadScope(),
+        data: { text: "Replacement response" },
+      });
+      const rewrittenResponse = await harness.app.request(
+        `/api/v1/threads/${thread.id}/conversation-outline`,
+      );
+      expect(rewrittenResponse.status).toBe(200);
+      const rewritten = threadConversationOutlineResponseSchema.parse(
+        await readJson(rewrittenResponse),
+      );
+      expect(rewritten.maxSeq).toBe(3);
+      expect(rewritten.items.map((item) => item.preview)).toEqual([
+        "Visible response",
+        "Replacement response",
+      ]);
+      expect(countFullOutlineQueries()).toBe(3);
+    });
+  });
+
+  it("keeps another thread's outline cached while one thread advances", async () => {
+    await withTestHarness(async (harness) => {
+      const stable = seedThreadFixture(harness);
+      const changing = seedThreadFixture(harness);
+      const stableUrl = `/api/v1/threads/${stable.thread.id}/conversation-outline`;
+      const changingUrl = `/api/v1/threads/${changing.thread.id}/conversation-outline`;
+      expect((await harness.app.request(stableUrl)).status).toBe(200);
+
+      for (let sequence = 1; sequence <= 130; sequence++) {
+        seedEvent(harness.deps, {
+          threadId: changing.thread.id,
+          environmentId: changing.environment.id,
+          sequence,
+          type: "system/manager/user_message",
+          scope: threadScope(),
+          data: { text: `Message ${sequence}` },
+        });
+        const response = await harness.app.request(changingUrl);
+        expect(response.status).toBe(200);
+        const outline = threadConversationOutlineResponseSchema.parse(
+          await readJson(response),
+        );
+        expect(outline.maxSeq).toBe(sequence);
+        expect(outline.items.at(-1)?.preview).toBe(`Message ${sequence}`);
+      }
+
+      const executions = await recordStatementExecutionsAsync(
+        harness.db.$client,
+        async () => {
+          const response = await harness.app.request(stableUrl);
+          expect(response.status).toBe(200);
+          expect(
+            threadConversationOutlineResponseSchema.parse(
+              await readJson(response),
+            ),
+          ).toEqual({ items: [], maxSeq: 0 });
+        },
+      );
+      const storedOutlineReads = executions.filter(({ sql }) =>
+        sql.startsWith('select "items_json", "projection_key"'),
+      );
+      expect(storedOutlineReads).toHaveLength(0);
     });
   });
 
@@ -1030,6 +1145,13 @@ describe("public thread data routes", () => {
         imageUrls: [],
         localImagePaths: [],
         localFilePaths: [uploaded.path],
+        localFileDetails: [
+          {
+            path: uploaded.path,
+            name: uploaded.name,
+            sizeBytes: uploaded.sizeBytes,
+          },
+        ],
       });
     });
   });
@@ -1193,6 +1315,7 @@ describe("public thread data routes", () => {
           status,
           taskStatus,
           skipTranscript: false,
+          foreground: false,
           workflowName: "fixture-mini",
           ...(status === "completed" ? { summary: "done" } : {}),
         },
@@ -1418,6 +1541,7 @@ describe("public thread data routes", () => {
           status: "pending" as const,
           taskStatus: "running" as const,
           skipTranscript: false,
+          foreground: false,
           ...(args.taskType === "local_workflow"
             ? { workflowName: "fixture-mini" }
             : {}),
@@ -1811,7 +1935,7 @@ describe("public thread data routes", () => {
       }
 
       const detailsResponse = await harness.app.request(
-        `/api/v1/threads/${thread.id}/timeline/turn-summary-details?turnId=${parentTurnRow.turnId}&sourceSeqStart=${parentTurnRow.sourceSeqStart}&sourceSeqEnd=${parentTurnRow.sourceSeqEnd}`,
+        `/api/v1/threads/${thread.id}/timeline/turn-summary-details?turnId=${parentTurnRow.turnId}&sourceSeqStart=${parentTurnRow.sourceSeqStart}&sourceSeqEnd=${parentTurnRow.sourceSeqEnd}&deferContent=true`,
       );
       expect(detailsResponse.status).toBe(200);
       const details = timelineTurnSummaryDetailsResponseSchema.parse(
@@ -1826,14 +1950,30 @@ describe("public thread data routes", () => {
         > => row.kind === "work" && row.workKind === "delegation",
       );
 
-      expect(delegation).toBeDefined();
-      expect(delegation?.callId).toBe("agent-call");
-      expect(delegation?.childRows).toContainEqual(
-        expect.objectContaining({
-          kind: "conversation",
-          text: "Child mapped the Telegram integration.",
-        }),
+      if (!delegation) {
+        throw new Error("Expected delegation row");
+      }
+      expect(delegation.callId).toBe("agent-call");
+      expect(delegation.childRows).toBeNull();
+
+      const delegationResponse = await harness.app.request(
+        `/api/v1/threads/${thread.id}/timeline/turn-summary-details?turnId=${delegation.turnId}&sourceSeqStart=${delegation.sourceSeqStart}&sourceSeqEnd=${delegation.sourceSeqEnd}&itemId=${delegation.callId}`,
       );
+      expect(delegationResponse.status).toBe(200);
+      const delegationDetails = timelineTurnSummaryDetailsResponseSchema.parse(
+        await readJson(delegationResponse),
+      );
+      expect(delegationDetails.rows).toEqual([
+        expect.objectContaining({
+          callId: "agent-call",
+          childRows: expect.arrayContaining([
+            expect.objectContaining({
+              kind: "conversation",
+              text: "Child mapped the Telegram integration.",
+            }),
+          ]),
+        }),
+      ]);
     });
   });
 
@@ -1971,7 +2111,7 @@ describe("public thread data routes", () => {
       if (!turnRow) {
         throw new Error("Expected a turn row");
       }
-      expect(turnRow.sourceSeqStart).toBe(1);
+      expect(turnRow.sourceSeqStart).toBe(2);
 
       const detailsResponse = await harness.app.request(
         `/api/v1/threads/${thread.id}/timeline/turn-summary-details?turnId=${turnRow.turnId}&sourceSeqStart=${turnRow.sourceSeqStart}&sourceSeqEnd=${turnRow.sourceSeqEnd}`,
@@ -2221,12 +2361,17 @@ describe("public thread data routes", () => {
           source: "tell",
         },
       });
+      seedTurnStarted(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        turnId: "turn-1",
+      });
       seedEvent(harness.deps, {
         threadId: thread.id,
         environmentId: environment.id,
         providerThreadId: "provider-output",
         scope: turnScope("turn-1"),
-        sequence: 2,
+        sequence: 3,
         type: "item/completed",
         data: {
           item: {
@@ -2236,12 +2381,17 @@ describe("public thread data routes", () => {
           },
         },
       });
+      seedTurnStarted(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        turnId: "turn-2",
+      });
       seedEvent(harness.deps, {
         threadId: thread.id,
         environmentId: environment.id,
         providerThreadId: "provider-output",
         scope: turnScope("turn-2"),
-        sequence: 3,
+        sequence: 5,
         type: "item/completed",
         data: {
           item: {
@@ -2274,22 +2424,14 @@ describe("public thread data routes", () => {
     });
   });
 
-  it("returns a user-visible system output when a later assistant item is empty", async () => {
+  it("skips malformed item/completed events and returns the last valid output", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedThreadFixture(harness);
 
-      seedEvent(harness.deps, {
+      seedTurnStarted(harness.deps, {
         threadId: thread.id,
         environmentId: environment.id,
-        providerThreadId: "provider-output",
-        scope: turnScope("turn-1"),
-        sequence: 1,
-        type: "system/manager/user_message",
-        data: {
-          text: "Visible system update",
-          toolCallId: "call-1",
-          turnId: "turn-1",
-        },
+        turnId: "turn-1",
       });
       seedEvent(harness.deps, {
         threadId: thread.id,
@@ -2297,36 +2439,6 @@ describe("public thread data routes", () => {
         providerThreadId: "provider-output",
         scope: turnScope("turn-1"),
         sequence: 2,
-        type: "item/completed",
-        data: {
-          item: {
-            type: "agentMessage",
-            id: "msg-1",
-            text: "",
-          },
-        },
-      });
-
-      const outputResponse = await harness.app.request(
-        `/api/v1/threads/${thread.id}/output`,
-      );
-      expect(outputResponse.status).toBe(200);
-      await expect(readJson(outputResponse)).resolves.toEqual({
-        output: "Visible system update",
-      });
-    });
-  });
-
-  it("skips malformed item/completed events and returns the last valid output", async () => {
-    await withTestHarness(async (harness) => {
-      const { environment, thread } = seedThreadFixture(harness);
-
-      seedEvent(harness.deps, {
-        threadId: thread.id,
-        environmentId: environment.id,
-        providerThreadId: "provider-output",
-        scope: turnScope("turn-1"),
-        sequence: 1,
         type: "item/completed",
         data: {
           item: {
@@ -2340,10 +2452,10 @@ describe("public thread data routes", () => {
         threadId: thread.id,
         environmentId: environment.id,
         providerThreadId: "provider-output",
-        scope: turnScope("turn-2"),
+        scope: turnScope("turn-1"),
         itemId: "msg-2",
         itemKind: null,
-        sequence: 2,
+        sequence: 3,
         type: "item/completed",
         data: {
           item: {
@@ -2635,8 +2747,8 @@ describe("public thread data routes", () => {
 
   it("creates and deletes thread queued messages", async () => {
     await withTestHarness(async (harness) => {
-      const capture = vi.fn<TelemetryService["capture"]>();
-      harness.deps.telemetry = { ...harness.deps.telemetry, capture };
+      const capture = vi.fn<TelemetryService["count"]>();
+      harness.deps.telemetry = { ...harness.deps.telemetry, count: capture };
       const { environment, thread } = seedThreadFixture(harness);
       seedEvent(harness.deps, {
         threadId: thread.id,
@@ -2690,12 +2802,11 @@ describe("public thread data routes", () => {
         id: queuedMessage.id,
       });
       expect(capture).toHaveBeenCalledWith({
-        name: "user_message_sent",
-        properties: {
-          is_child_thread: false,
-          message_source: "queued_message",
-          provider: "codex",
-        },
+        name: "message_sent",
+        initiator: "user",
+        provider: "codex",
+        isChildThread: false,
+        messageSource: "queued_message",
       });
       const queuedMessageBeforeUpdate = getQueuedThreadMessage(
         harness.db,
@@ -2730,32 +2841,6 @@ describe("public thread data routes", () => {
         id: queuedMessage.id,
       });
 
-      const staleUpdateResponse = await harness.app.request(
-        `/api/v1/threads/${thread.id}/queued-messages/${queuedMessage.id}`,
-        {
-          method: "PATCH",
-          headers: {
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({
-            expectedUpdatedAt: queuedMessageBeforeUpdate?.updatedAt,
-            input: [{ type: "text", text: "Stale queued message edit" }],
-          }),
-        },
-      );
-      expect(staleUpdateResponse.status).toBe(409);
-      await expect(readJson(staleUpdateResponse)).resolves.toMatchObject({
-        code: "invalid_request",
-        message: "Queued message changed since editing began",
-      });
-      expect(
-        getQueuedThreadMessage(harness.db, queuedMessage.id)?.content,
-      ).toBe(
-        JSON.stringify([
-          { type: "text", text: "Edited queued message", mentions: [] },
-        ]),
-      );
-
       const deleteResponse = await harness.app.request(
         `/api/v1/threads/${thread.id}/queued-messages/${queuedMessage.id}`,
         {
@@ -2763,15 +2848,18 @@ describe("public thread data routes", () => {
         },
       );
       expect(deleteResponse.status).toBe(200);
-      await expect(readJson(deleteResponse)).resolves.toEqual({ ok: true });
+      await expect(readJson(deleteResponse)).resolves.toEqual({
+        ok: true,
+        progress: "complete",
+      });
       expect(getQueuedThreadMessage(harness.db, queuedMessage.id)).toBeNull();
     });
   });
 
   it("queues public send requests with sender context while the target thread is active", async () => {
     await withTestHarness(async (harness) => {
-      const capture = vi.fn<TelemetryService["capture"]>();
-      harness.deps.telemetry = { ...harness.deps.telemetry, capture };
+      const capture = vi.fn<TelemetryService["count"]>();
+      harness.deps.telemetry = { ...harness.deps.telemetry, count: capture };
       const { project, thread } = seedThreadFixture(harness, {
         thread: {
           status: "active",
@@ -2820,8 +2908,6 @@ describe("public thread data routes", () => {
       expect(JSON.parse(queuedRows[0]?.content ?? "null")).toEqual([
         { type: "text", text: "Queued active follow-up", mentions: [] },
       ]);
-      // Nothing was dispatched, and queueing writes no timeline event at all:
-      // the queue rows above the composer are the only narration of a wait.
       expect(
         harness.db
           .select({ type: events.type })
@@ -3209,6 +3295,7 @@ describe("public thread data routes", () => {
         threadId: thread.id,
         content: textInput("Third queued message"),
       });
+      const notifyThread = vi.spyOn(harness.hub, "notifyThread");
       const response = await harness.app.request(
         `/api/v1/threads/${thread.id}/queued-messages/${secondQueuedMessage.id}/order`,
         {
@@ -3232,6 +3319,7 @@ describe("public thread data routes", () => {
         secondQueuedMessage.id,
         thirdQueuedMessage.id,
       ]);
+      expect(notifyThread).not.toHaveBeenCalled();
     });
   });
 
@@ -3453,7 +3541,7 @@ describe("public thread data routes", () => {
           [{ type: "text", text: "First grouped queued message" }],
           [{ type: "text", text: "Second grouped queued message" }],
         ],
-        target: { mode: "start" },
+        target: { mode: "auto", expectedTurnId: null },
       });
 
       expect(
@@ -3640,7 +3728,7 @@ describe("public thread data routes", () => {
       installFakeEnvironmentProvider({
         id: "personal-workspace",
         pluginId: "bb-plugin-environment-personal-workspace",
-        displayName: "Personal workspace",
+        displayName: "Personal folder",
         requires: {
           projectCheckout: false,
           gitCheckout: false,
@@ -3821,7 +3909,7 @@ describe("public thread data routes", () => {
       installFakeEnvironmentProvider({
         id: "personal-workspace",
         pluginId: "bb-plugin-environment-personal-workspace",
-        displayName: "Personal workspace",
+        displayName: "Personal folder",
         requires: {
           projectCheckout: false,
           gitCheckout: false,
@@ -3889,18 +3977,8 @@ describe("public thread data routes", () => {
               result: { providerThreadId: "provider-immediate-reprovision" },
             };
           }
-          if (request.command.type === "host.list_files") {
-            return {
-              ok: true,
-              result: { files: [], truncated: false },
-            };
-          }
-          if (request.command.type === "host.read_file") {
-            return {
-              ok: false,
-              errorCode: "ENOENT",
-              errorMessage: `Path does not exist: ${request.command.path}`,
-            };
+          if (request.command.type === "host.read_workspace_agent_context") {
+            return { ok: true, result: EMPTY_WORKSPACE_AGENT_CONTEXT };
           }
           throw new Error(`Unexpected RPC command ${request.command.type}`);
         },
@@ -3967,7 +4045,7 @@ describe("public thread data routes", () => {
       installFakeEnvironmentProvider({
         id: "personal-workspace",
         pluginId: "bb-plugin-environment-personal-workspace",
-        displayName: "Personal workspace",
+        displayName: "Personal folder",
         requires: {
           projectCheckout: false,
           gitCheckout: false,
@@ -4256,9 +4334,6 @@ describe("public thread data routes", () => {
         },
       );
 
-      // "Send now" overrides plugin waits, not core ones: the workspace is
-      // still being prepared, so the row goes back on the queue waiting on that
-      // rather than being dispatched into a thread that cannot take it.
       expect(sendResponse.status).toBe(409);
       await expect(readJson(sendResponse)).resolves.toMatchObject({
         code: "queued_message_still_waiting",
@@ -4338,37 +4413,6 @@ describe("public thread data routes", () => {
     });
   });
 
-  it("resolves thread storage location without a host filesystem command", async () => {
-    await withTestHarness(async (harness) => {
-      const { host } = seedHostSession(harness.deps);
-      const { project } = seedProjectWithSource(harness.deps, {
-        hostId: host.id,
-        path: "/tmp/project-source",
-      });
-      const environment = seedEnvironment(harness.deps, {
-        hostId: host.id,
-        projectId: project.id,
-        path: "/tmp/project-source",
-      });
-      const thread = seedThread(harness.deps, {
-        projectId: project.id,
-        environmentId: environment.id,
-      });
-
-      const response = await harness.app.request(
-        `/api/v1/threads/${thread.id}/thread-storage/location`,
-      );
-
-      expect(response.status).toBe(200);
-      expect(
-        threadStorageLocationResponseSchema.parse(await readJson(response)),
-      ).toEqual({
-        hostId: host.id,
-        storageRootPath: `/tmp/bb-host-data/${host.id}/thread-storage/${thread.id}`,
-      });
-    });
-  });
-
   it("lists thread storage paths via host.list_paths", async () => {
     await withTestHarness(async (harness) => {
       const { host } = seedHostSession(harness.deps);
@@ -4394,10 +4438,11 @@ describe("public thread data routes", () => {
         harness,
         ({ command }) =>
           command.type === "host.list_paths" &&
-          command.path === threadStoragePath,
+          command.rootPaths[0] === threadStoragePath,
       );
       expect(pathsCommand.command).toMatchObject({
-        path: threadStoragePath,
+        rootPaths: [threadStoragePath],
+        followRootSymlink: false,
         query: "notes",
         limit: 1000,
         includeFiles: true,
@@ -4413,6 +4458,7 @@ describe("public thread data routes", () => {
             name: "notes",
             score: 100,
             positions: [0, 1, 2, 3, 4],
+            rootPath: threadStoragePath,
           },
           {
             kind: "file",
@@ -4420,6 +4466,7 @@ describe("public thread data routes", () => {
             name: "plan.md",
             score: 75,
             positions: [0, 1, 2, 3, 4],
+            rootPath: threadStoragePath,
           },
         ],
         truncated: false,
@@ -4601,6 +4648,116 @@ describe("public thread data routes", () => {
         `/api/v1/threads/${thread.id}/events?limit=1000`,
       );
       expect(response.status).toBe(400);
+      await expect(readJson(response)).resolves.toMatchObject({
+        code: "invalid_request",
+        message:
+          "limit cannot exceed 100 events per request: read further pages with afterSeq or beforeSeq",
+      });
+
+      const atLimit = await harness.app.request(
+        `/api/v1/threads/${thread.id}/events?limit=100`,
+      );
+      expect(atLimit.status).toBe(200);
+      await expect(readJson(atLimit)).resolves.toHaveLength(100);
+    });
+  });
+
+  it("reads a thread event page through the SDK with the size as a number or a decimal string, pages on from the seq of an event, and refuses a size over the limit", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedThreadFixture(harness);
+      for (let sequence = 1; sequence <= 3; sequence += 1) {
+        seedEvent(harness.deps, {
+          data: { message: `error ${sequence}` },
+          environmentId: environment.id,
+          scope: threadScope(),
+          sequence,
+          threadId: thread.id,
+          type: "system/error",
+        });
+      }
+      const sdk = createBbSdk({
+        transport: createHttpTransport({
+          baseUrl: "http://localhost",
+          runtime: "node",
+          fetch: async (input, init) =>
+            harness.app.fetch(new Request(input, init)),
+        }),
+      });
+
+      const asNumber = await sdk.threads.events.list({
+        limit: 2,
+        threadId: thread.id,
+      });
+      expect(asNumber.map((event) => event.seq)).toEqual([1, 2]);
+      await expect(
+        sdk.threads.events.list({ limit: "2", threadId: thread.id }),
+      ).resolves.toEqual(asNumber);
+
+      const [, second] = asNumber;
+      if (second === undefined) {
+        throw new Error("expected two events");
+      }
+      await expect(
+        sdk.threads.events.list({ afterSeq: second.seq, threadId: thread.id }),
+      ).resolves.toMatchObject([{ seq: 3 }]);
+      await expect(
+        sdk.threads.events.list({
+          beforeSeq: second.seq,
+          order: "desc",
+          threadId: thread.id,
+        }),
+      ).resolves.toMatchObject([{ seq: 1 }]);
+
+      for (const limit of [101, "101"]) {
+        await expect(
+          sdk.threads.events.list({ limit, threadId: thread.id }),
+        ).rejects.toMatchObject({
+          code: "invalid_request",
+          message:
+            "HTTP 400: limit cannot exceed 100 events per request: read further pages with afterSeq or beforeSeq",
+          status: 400,
+        });
+      }
+    });
+  });
+
+  it("says where the timeline anchors come from when one is missing or made up", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedThreadFixture(harness);
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        sequence: 1,
+        type: "system/error",
+        scope: threadScope(),
+        data: { message: "first" },
+      });
+      const pairMessage =
+        "beforeAnchorSeq and beforeAnchorId must be provided together: they are the anchorSeq and anchorId of the timelinePage.olderCursor of the page read before. Leave both out for the latest page";
+
+      for (const oneAnchorAlone of ["beforeAnchorSeq=1", "beforeAnchorId=1"]) {
+        const response = await harness.app.request(
+          `/api/v1/threads/${thread.id}/timeline?${oneAnchorAlone}`,
+        );
+        expect(response.status).toBe(400);
+        await expect(readJson(response)).resolves.toMatchObject({
+          code: "invalid_request",
+          message: pairMessage,
+        });
+      }
+
+      const anchorIdMadeUpFromSeq = encodeURIComponent(
+        `${thread.id}:user-seed:1`,
+      );
+      const madeUp = await harness.app.request(
+        `/api/v1/threads/${thread.id}/timeline?beforeAnchorSeq=1&beforeAnchorId=${anchorIdMadeUpFromSeq}`,
+      );
+      expect(madeUp.status).toBe(400);
+      await expect(readJson(madeUp)).resolves.toMatchObject({
+        code: "invalid_request",
+        message:
+          "Timeline pagination cursor is not valid or no longer available: beforeAnchorSeq and beforeAnchorId must be the timelinePage.olderCursor of a page of this thread's timeline, unchanged. Reload the latest page and page from its olderCursor",
+      });
     });
   });
 
@@ -4633,7 +4790,7 @@ describe("public thread data routes", () => {
           serviceTier: "default",
           reasoningLevel: "medium",
           permissionMode: "full",
-          claimedAt: null,
+          state: "queued",
           sortKey: "V",
           createdAt: now,
           updatedAt: now,

@@ -12,6 +12,7 @@ import type {
   SystemAppUpdateResult,
   SystemAppUpdateStatus,
 } from "@bb/server-contract";
+import { BbHttpError } from "@bb/sdk/browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { appToast } from "@/components/ui/app-toast";
 import { systemAppUpdateQueryKey } from "@/hooks/queries/query-keys";
@@ -54,7 +55,10 @@ function status(
     blocked: null,
     current: { commit: null, version: "1.1.0" },
     lastResult: null,
+    autoUpdate: false,
+    availableSkipped: false,
     runningThreadCount: 0,
+    scheduled: null,
     support: { kind: "supported", mode: "npm" },
     ...overrides,
   };
@@ -152,25 +156,6 @@ describe("AppUpdateHost", () => {
     });
   });
 
-  it("covers the app while bb restarts into the new version", async () => {
-    vi.mocked(sdk.system.appUpdate).mockResolvedValue(
-      status({
-        activity: {
-          phase: "restarting",
-          startedAt: "2026-09-23T00:00:00.000Z",
-          targetVersion: "1.2.0",
-        },
-      }),
-    );
-
-    renderHost();
-
-    expect(await screen.findByText("Updating bb to 1.2.0")).toBeDefined();
-    expect(
-      document.querySelector("[data-app-update-overlay]")?.getAttribute("role"),
-    ).toBe("dialog");
-  });
-
   it("stays quiet when there is nothing to report", async () => {
     vi.mocked(sdk.system.appUpdate).mockResolvedValue(
       status({ lastResult: result({ acknowledged: true }) }),
@@ -204,23 +189,6 @@ describe("AppUpdateHost", () => {
     expect(sdk.system.acknowledgeAppUpdate).not.toHaveBeenCalled();
   });
 
-  it("lets the user dismiss a restart overlay that outlasts its patience", async () => {
-    vi.mocked(sdk.system.appUpdate).mockResolvedValue(
-      status({
-        activity: {
-          phase: "restarting",
-          startedAt: "2026-09-23T00:00:00.000Z",
-          targetVersion: "1.2.0",
-        },
-      }),
-    );
-
-    renderHost({ restartPatienceMs: 10 });
-
-    fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
-    expect(document.querySelector("[data-app-update-overlay]")).toBeNull();
-  });
-
   it("keeps the details open when dismissing the result fails", async () => {
     const failed = result({
       message: "Server failed to start",
@@ -247,5 +215,40 @@ describe("AppUpdateHost", () => {
       );
     });
     expect(screen.getByRole("dialog")).toBeDefined();
+  });
+
+  it("shows the server's reason without the HTTP status when dismissing is refused", async () => {
+    const failed = result({
+      message: "Server failed to start",
+      outcome: "failed",
+    });
+    vi.mocked(sdk.system.appUpdate).mockResolvedValue(
+      status({ lastResult: failed }),
+    );
+    vi.mocked(sdk.system.acknowledgeAppUpdate).mockRejectedValue(
+      new BbHttpError({
+        status: 409,
+        code: "app_update_rejected",
+        message: "The bb-app launcher did not respond.",
+        body: {
+          code: "app_update_rejected",
+          message: "The bb-app launcher did not respond.",
+        },
+      }),
+    );
+    renderHost();
+    await waitFor(() => expect(appToast.error).toHaveBeenCalled());
+
+    act(() => openAppUpdateResultDetails(failed));
+    fireEvent.click(await screen.findByRole("button", { name: "Dismiss" }));
+
+    await waitFor(() => {
+      expect(appToast.error).toHaveBeenCalledWith(
+        "Couldn't dismiss the update result",
+        expect.objectContaining({
+          description: "The bb-app launcher did not respond.",
+        }),
+      );
+    });
   });
 });

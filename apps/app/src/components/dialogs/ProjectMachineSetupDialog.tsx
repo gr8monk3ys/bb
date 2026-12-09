@@ -16,7 +16,7 @@ import {
 import { Icon } from "@bb/shared-ui/icon";
 import { Input } from "@bb/shared-ui/input";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { RemotePathBrowser } from "@/components/dialogs/RemotePathBrowser";
+import { LazyRemotePathBrowser } from "@/components/dialogs/LazyRemotePathBrowser";
 import { useAddProjectSource } from "@/hooks/mutations/project-mutations";
 import {
   isHostPathMissing,
@@ -25,6 +25,7 @@ import {
 import { useHostCloneDefaultPath } from "@/hooks/queries/host-queries";
 import { BbHttpError } from "@bb/sdk/browser";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 export interface ProjectMachineSetupDialogTarget {
   projectId: string;
@@ -210,10 +211,10 @@ function ProjectMachineSetupDialogContent({
         placeholder={defaultClonePathQuery.data ?? "/path/to/checkout"}
         onChange={(event) => setClonePathDraft(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter") {
+          if (isNonImeKey(event, "Enter")) {
             event.preventDefault();
             commitClonePathEdit();
-          } else if (event.key === "Escape") {
+          } else if (isNonImeKey(event, "Escape")) {
             event.preventDefault();
             setIsEditingClonePath(false);
           }
@@ -232,20 +233,26 @@ function ProjectMachineSetupDialogContent({
       </Button>
     </div>
   ) : (
-    <p className="break-all text-xs text-muted-foreground">
-      into <span className="text-foreground">{clonePath ?? "…"}</span>{" "}
-      <button
+    <div className="flex items-start gap-2">
+      <p className="min-w-0 flex-1 break-all text-xs text-muted-foreground">
+        into <span className="text-foreground">{clonePath ?? "…"}</span>
+      </p>
+      <Button
         type="button"
-        className="text-primary hover:underline disabled:opacity-50"
+        variant="outline"
+        size="sm"
+        className="h-6 shrink-0 gap-1 px-2 text-xs [&_[data-icon-root]]:size-3.5"
+        aria-label="Change clone destination"
         disabled={pending}
         onClick={() => {
           setClonePathDraft(clonePath ?? "");
           setIsEditingClonePath(true);
         }}
       >
-        change
-      </button>
-    </p>
+        <Icon name="FolderEdit" />
+        Change
+      </Button>
+    </div>
   );
 
   return (
@@ -292,7 +299,7 @@ function ProjectMachineSetupDialogContent({
           </div>
         ) : null}
         {option === "folder" ? (
-          <RemotePathBrowser
+          <LazyRemotePathBrowser
             hostId={target.hostId}
             allowCreateFolder={false}
             onDirectoryChange={(directory) => {
@@ -373,7 +380,7 @@ function SetupOptionCard({
       }}
       onKeyDown={(event) => {
         if (disabled) return;
-        if (event.key === " " || event.key === "Enter") {
+        if (event.key === " " || isNonImeKey(event, "Enter")) {
           event.preventDefault();
           onSelect();
         }

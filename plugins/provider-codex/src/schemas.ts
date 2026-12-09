@@ -7,7 +7,7 @@ import {
   jsonRpcEnvelopeSchema,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { z } from "zod";
-import type { CodexErrorInfo as GeneratedCodexErrorInfo } from "./generated/codex-app-server/schema/v2/CodexErrorInfo.js";
+import { codexAsyncQuestionSchema } from "./extension-kinds.js";
 
 const codexTurnStatusSchema = z.enum([
   "completed",
@@ -35,11 +35,13 @@ const codexPlanStepStatusSchema = z.enum([
 const codexThreadGoalStatusSchema = z.enum([
   "active",
   "paused",
+  "blocked",
+  "usageLimited",
   "budgetLimited",
   "complete",
 ]);
 
-const codexThreadGoalSchema = z
+export const codexThreadGoalSchema = z
   .object({
     objective: z.string(),
     status: codexThreadGoalStatusSchema,
@@ -323,6 +325,29 @@ export const codexPermissionsRequestApprovalParamsSchema = z.object({
   permissions: codexRequestPermissionsSchema,
 });
 
+const codexToolRequestUserInputOptionSchema = z.object({
+  label: z.string(),
+  description: z.string(),
+});
+
+const codexToolRequestUserInputQuestionSchema = z.object({
+  id: z.string(),
+  header: z.string(),
+  question: z.string(),
+  isSecret: z.boolean().default(false),
+  options: z
+    .array(codexToolRequestUserInputOptionSchema)
+    .nullable()
+    .default(null),
+});
+
+export const codexToolRequestUserInputParamsSchema = z.object({
+  threadId: z.string(),
+  turnId: z.string(),
+  itemId: z.string(),
+  questions: z.array(codexToolRequestUserInputQuestionSchema),
+});
+
 const codexThreadItemEnvelopeSchema = z
   .object({
     type: z.string(),
@@ -342,6 +367,13 @@ export const codexSubAgentActivityItemSchema = z
 export type CodexSubAgentActivityItem = z.infer<
   typeof codexSubAgentActivityItemSchema
 >;
+
+export const codexAsyncQuestionItemSchema = z.object({
+  type: z.literal("agentMessage"),
+  id: z.string().min(1),
+  delivery: z.literal("async"),
+  questions: z.array(codexAsyncQuestionSchema).min(1),
+});
 
 export const codexHandledThreadItemSchema = z.discriminatedUnion("type", [
   z
@@ -364,6 +396,7 @@ export const codexHandledThreadItemSchema = z.discriminatedUnion("type", [
       id: z.string(),
       command: z.string(),
       cwd: z.string(),
+      processId: z.string().nullish(),
       status: codexToolReferenceStatusSchema,
       aggregatedOutput: z.string().nullable(),
       exitCode: z.number().nullable(),
@@ -498,13 +531,18 @@ const codexErrorHttpStatusSchema = z
   })
   .strip();
 
-const codexErrorInfoSchema = z.union([
+const knownCodexErrorInfoSchema = z.union([
   z.literal("contextWindowExceeded"),
   z.literal("sessionBudgetExceeded"),
   z.literal("usageLimitExceeded"),
+  z.literal("rateLimitExceeded"),
+  z.literal("flexUnavailable"),
   z.literal("serverOverloaded"),
+  z.literal("modelNotFound"),
+  z.literal("policyCapacityUnavailable"),
   z.literal("cyberPolicy"),
   z.literal("misalignmentPolicyViolation"),
+  z.literal("tooManyDenials"),
   z.object({ httpConnectionFailed: codexErrorHttpStatusSchema }),
   z.object({ responseStreamConnectionFailed: codexErrorHttpStatusSchema }),
   z.literal("internalServerError"),
@@ -523,13 +561,19 @@ const codexErrorInfoSchema = z.union([
   }),
   z.literal("other"),
 ]);
-export type CodexErrorInfo = z.infer<typeof codexErrorInfoSchema>;
-const codexErrorInfoSchemaMatchesGenerated: GeneratedCodexErrorInfo extends CodexErrorInfo
-  ? CodexErrorInfo extends GeneratedCodexErrorInfo
-    ? true
-    : false
-  : false = true;
-void codexErrorInfoSchemaMatchesGenerated;
+
+const unrecognizedCodexErrorInfoSchema = z
+  .union([z.string(), z.record(z.string(), z.unknown())])
+  .transform((value) => ({
+    unrecognized:
+      typeof value === "string" ? value : (Object.keys(value)[0] ?? "unknown"),
+  }));
+
+const codexErrorInfoSchema = z.union([
+  knownCodexErrorInfoSchema,
+  unrecognizedCodexErrorInfoSchema,
+]);
+export type CodexErrorInfo = z.output<typeof codexErrorInfoSchema>;
 
 const codexTurnErrorSchema = z
   .object({
@@ -1030,6 +1074,18 @@ export const codexHandledEventSchema = z.discriminatedUnion("method", [
     "warning",
     z
       .object({ threadId: z.string().nullable(), message: z.string() })
+      .passthrough(),
+  ),
+  createCodexEventSchema(
+    "mcpServer/startupStatus/updated",
+    z
+      .object({
+        threadId: z.string().nullable().optional(),
+        name: z.string().min(1),
+        status: z.enum(["starting", "ready", "failed", "cancelled"]),
+        error: z.string().nullable().optional(),
+        failureReason: z.string().nullable().optional(),
+      })
       .passthrough(),
   ),
 ]);

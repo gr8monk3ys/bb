@@ -33,6 +33,8 @@ it("does not install incompatible catalog entries", () => {
       installed={false}
       disabled
       onInstall={install}
+      installJob={null}
+      onCancelInstall={vi.fn()}
     />,
   );
   const button = screen.getByRole("button", { name: "Install Notes" });
@@ -43,29 +45,31 @@ it("does not install incompatible catalog entries", () => {
 });
 
 it.each([
-  { state: "installable", disabled: false, installed: false, icon: "Download" },
-  { state: "blocked", disabled: true, installed: false, icon: "AlertTriangle" },
-  { state: "installed", disabled: false, installed: true, icon: "Check" },
-])("shows the $state state with the $icon icon", (state) => {
+  { state: "running" as const, cancels: true },
+  { state: "cancelling" as const, cancels: false },
+])("cancels a $state install only once", ({ state, cancels }) => {
+  const install = vi.fn();
+  const cancel = vi.fn();
   render(
-    state.installed ? (
-      <PluginCatalogInstallControl
-        displayName="Notes"
-        installed
-        included={false}
-        onUninstall={vi.fn()}
-      />
-    ) : (
-      <PluginCatalogInstallControl
-        displayName="Notes"
-        installed={false}
-        disabled={state.disabled}
-        onInstall={vi.fn()}
-      />
-    ),
+    <PluginCatalogInstallControl
+      displayName="Notes"
+      installed={false}
+      disabled={false}
+      onInstall={install}
+      installJob={{
+        id: "job-1",
+        target: {
+          kind: "catalog",
+          entryId: "notes",
+          marketplace: "bb-community",
+        },
+        displayName: "Notes",
+        state,
+      }}
+      onCancelInstall={cancel}
+    />,
   );
-  const button = screen.getByRole("button");
-  expect(button.querySelector("[data-icon]")?.getAttribute("data-icon")).toBe(
-    state.icon,
-  );
+  fireEvent.click(screen.getByRole("button"));
+  expect(install).not.toHaveBeenCalled();
+  expect(cancel.mock.calls).toEqual(cancels ? [["job-1"]] : []);
 });

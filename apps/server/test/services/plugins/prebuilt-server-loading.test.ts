@@ -11,19 +11,11 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import {
-  createConnection,
-  migrate,
-  setExperiments,
-  upsertInstalledPlugin,
-  type DbConnection,
-} from "@bb/db";
-import {
-  defaultExperiments,
-  PLUGIN_SDK_MAJOR,
-  PLUGIN_SDK_VERSION,
-} from "@bb/domain";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { upsertInstalledPlugin, type DbConnection } from "@bb/db";
+import { buildPluginServer } from "@bb/plugin-build";
+import { createMigratedConnection } from "@bb/db/testing";
+import { PLUGIN_SDK_MAJOR, PLUGIN_SDK_VERSION } from "@bb/domain";
 import type { Logger } from "@bb/logger";
 import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
 import {
@@ -33,7 +25,16 @@ import {
 import { testLogger } from "../../helpers/test-app.js";
 import { createNoopTelemetryService } from "../../../src/services/system/telemetry.js";
 
+vi.mock("@bb/plugin-build", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@bb/plugin-build")>();
+  return { ...actual, buildPluginServer: vi.fn(actual.buildPluginServer) };
+});
+
 const logger = testLogger as unknown as Logger;
+
+async function settleTimestamps() {
+  await new Promise((resolve) => setTimeout(resolve, 50));
+}
 
 function gitPersistence(url: string, requestedRef: string) {
   return {
@@ -72,16 +73,15 @@ describe("prebuilt server bundle loading", () => {
   let workDir: string;
   let service: PluginService;
 
-  beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
-    workDir = await mkdtemp(join(tmpdir(), "bb-plugin-prebuilt-"));
-    service = createPluginService({
+  function createService() {
+    return createPluginService({
       aiServices: createAiServiceRegistry(),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -90,6 +90,12 @@ describe("prebuilt server bundle loading", () => {
       appVersion: "0.9.0",
       loadTimeoutMs: 2000,
     });
+  }
+
+  beforeEach(async () => {
+    db = createMigratedConnection();
+    workDir = await mkdtemp(join(tmpdir(), "bb-plugin-prebuilt-"));
+    service = createService();
   });
 
   afterEach(async () => {
@@ -170,6 +176,7 @@ export default function plugin() {
 }
 `,
     );
+    await settleTimestamps();
 
     const installed = await service.installPath(rootDir);
     expect(installed.status).toBe("running");
@@ -209,55 +216,6 @@ export default function plugin() {
     ).toHaveLength(2);
   });
 
-  it("uses JITI on the next load when the legacy loader experiment is enabled", async () => {
-    const rootDir = await writePrebuiltPlugin("bb-plugin-legacy-loader");
-    const sourcePath = join(rootDir, "server.ts");
-    await writeFile(
-      sourcePath,
-      `const value: string = "native";
-export default function plugin() {
-  globalThis.__loaderExperimentValue = value;
-}
-`,
-    );
-
-    const installed = await service.installPath(rootDir);
-    expect(installed.status).toBe("running");
-    expect(
-      (globalThis as Record<string, unknown>).__loaderExperimentValue,
-    ).toBe("native");
-    const cacheRoot = join(workDir, "data", "plugins", "runtime", "server");
-    const before = (await readdir(cacheRoot, { recursive: true })).filter(
-      (file) => file.endsWith("server.cjs"),
-    );
-    expect(before).toHaveLength(1);
-
-    setExperiments(db, {
-      ...defaultExperiments,
-      legacyJitiPluginLoader: true,
-    });
-    await writeFile(
-      sourcePath,
-      `const value: string = "jiti";
-export default function plugin() {
-  globalThis.__loaderExperimentValue = value;
-}
-`,
-    );
-    expect(
-      (globalThis as Record<string, unknown>).__loaderExperimentValue,
-    ).toBe("native");
-
-    await service.reload("legacy-loader");
-    expect(
-      (globalThis as Record<string, unknown>).__loaderExperimentValue,
-    ).toBe("jiti");
-    const after = (await readdir(cacheRoot, { recursive: true })).filter(
-      (file) => file.endsWith("server.cjs"),
-    );
-    expect(after).toEqual(before);
-  });
-
   it("bounds compiled artifacts and evicts loaded source modules", async () => {
     const rootDir = await writePrebuiltPlugin("bb-plugin-reload-retention");
     const sourcePath = join(rootDir, "server.ts");
@@ -290,14 +248,15 @@ export default function plugin() {
     const linkedDataDir = join(workDir, "linked-data");
     await mkdir(realDataDir);
     await symlink(realDataDir, linkedDataDir, "dir");
-    const linkedDb = createConnection(":memory:");
-    migrate(linkedDb);
+    const linkedDb = createMigratedConnection();
     const linkedService = createPluginService({
       aiServices: createAiServiceRegistry(),
       telemetry: createNoopTelemetryService(),
       db: linkedDb,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -365,6 +324,42 @@ export default function plugin() {
     const entry = service.list().find((plugin) => plugin.id === "minordist");
     expect(entry?.status).toBe("error");
     expect(entry?.statusDetail).toContain("source must not load");
+  });
+
+  it("pre-1.0: builds an older-SDK prebuild's source once across bb starts", async () => {
+    const rootDir = await writePrebuiltPlugin("bb-plugin-olddist", {
+      sdkMajor: PLUGIN_SDK_MAJOR,
+      sdkVersion: `${PLUGIN_SDK_MAJOR}.999.0`,
+    });
+    await writeFile(
+      join(rootDir, "server.ts"),
+      `export default function plugin() {
+  globalThis.__oldDistSourceLoads = (globalThis.__oldDistSourceLoads ?? 0) + 1;
+}
+`,
+    );
+    await settleTimestamps();
+    upsertInstalledPlugin(db, {
+      ...gitPersistence("https://github.com/acme/bb-plugin-olddist", "v1"),
+      id: "olddist",
+      source: "git:github.com/acme/bb-plugin-olddist@v1",
+      rootDir,
+      version: "0.1.0",
+      enabled: true,
+    });
+    const state = globalThis as Record<string, unknown>;
+    const before = (state.__oldDistSourceLoads as number | undefined) ?? 0;
+    vi.mocked(buildPluginServer).mockClear();
+
+    await service.reload("olddist");
+    await service.stop();
+    service = createService();
+    await service.reload("olddist");
+
+    const entry = service.list().find((plugin) => plugin.id === "olddist");
+    expect(entry?.status).toBe("running");
+    expect(state.__oldDistSourceLoads).toBe(before + 2);
+    expect(buildPluginServer).toHaveBeenCalledTimes(1);
   });
 
   it("falls back to source when the dist meta's SDK major mismatches", async () => {

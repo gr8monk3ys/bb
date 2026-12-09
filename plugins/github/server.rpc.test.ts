@@ -1,5 +1,4 @@
 import {
-  chmodSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -7,14 +6,16 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
+import { installFakeGh } from "./testing/fake-gh";
 
 let binDir: string;
 let callLog: string;
-const originalPath = process.env.PATH;
+let restoreEnv: () => void;
 
 function ghCalls(): string[] {
   if (!existsSync(callLog)) return [];
@@ -173,33 +174,57 @@ beforeEach(() => {
     ],
   ]);
 
-  writeFileSync(
-    join(binDir, "gh"),
-    `#!/usr/bin/env bash
-echo "$*" >> "${callLog}"
-case "$*" in
-  "--version") echo "gh version 2.96.0 (fake)";;
-  "auth status --hostname github.com --active") echo "authenticated";;
-  "api user") printf '%s\n' '{"login":"octocat"}';;
-  "api repos/acme/widgets/assignees?per_page=100") printf '%s\n' '[{"login":"zoe"},{"login":"alice"},{"login":""}]';;
-  "api repos/acme/widgets/labels?per_page=100") printf '%s\n' '[{"name":"triage"},{"name":" bug "},{"name":""}]';;
-  "api graphql "*) printf '%s\n' '${lists}';;
-  "issue view 7 -R acme/widgets --json labels") printf '%s\n' '{"labels":[{"name":"bug"},{"name":"old"}]}';;
-  "issue view 7 -R acme/widgets --json"*) printf '%s\n' '${issueDetail}';;
-  "pr view 42 -R acme/widgets --json"*) printf '%s\n' '${pullDetail}';;
-  "api --paginate --slurp repos/acme/widgets/pulls/42/comments?per_page=100") printf '%s\n' '${reviewComments}';;
-  "api --paginate --slurp repos/acme/widgets/pulls/42/files?per_page=100") printf '%s\n' '${pullFiles}';;
-  "issue edit "*) printf '%s\n' '[]';;
-  *) printf '%s\n' '[]';;
-esac
-`,
+  const uncachedIssueDetail = JSON.stringify({
+    number: 99,
+    title: "Uncached issue",
+    state: "OPEN",
+    author: { login: "alice" },
+    url: "https://github.com/acme/widgets/issues/99",
+    body: "Live uncached issue body.",
+  });
+  const uncachedPullDetail = JSON.stringify({
+    number: 99,
+    title: "Uncached pull",
+    state: "OPEN",
+    author: { login: "bob" },
+    url: "https://github.com/acme/widgets/pull/99",
+    body: "Live uncached pull body.",
+  });
+
+  restoreEnv = installFakeGh(
+    binDir,
+    `const callLog = ${JSON.stringify(callLog)};
+const joined = args.join(" ");
+fs.appendFileSync(callLog, joined + "\\n");
+const exact = {
+  "--version": "gh version 2.96.0 (fake)",
+  "auth status --hostname github.com --active": "authenticated",
+  "api user": '{"login":"octocat"}',
+  "api repos/acme/widgets/assignees?per_page=100": '[{"login":"zoe"},{"login":"alice"},{"login":""}]',
+  "api repos/acme/widgets/labels?per_page=100": '[{"name":"triage"},{"name":" bug "},{"name":""}]',
+  "issue view 7 -R acme/widgets --json labels": '{"labels":[{"name":"bug"},{"name":"old"}]}',
+  "api --paginate --slurp repos/acme/widgets/pulls/42/comments?per_page=100": ${JSON.stringify(reviewComments)},
+  "api --paginate --slurp repos/acme/widgets/pulls/42/files?per_page=100": ${JSON.stringify(pullFiles)},
+};
+const prefixed = [
+  ["api graphql ", ${JSON.stringify(lists)}],
+  ["issue view 7 -R acme/widgets --json", ${JSON.stringify(issueDetail)}],
+  ["issue view 99 -R acme/widgets --json", ${JSON.stringify(uncachedIssueDetail)}],
+  ["pr view 42 -R acme/widgets --json", ${JSON.stringify(pullDetail)}],
+  ["pr view 99 -R acme/widgets --json", ${JSON.stringify(uncachedPullDetail)}],
+  ["issue edit ", "[]"],
+];
+if (joined.startsWith("issue view 404 ")) {
+  process.stderr.write("not found\\n");
+  process.exit(1);
+}
+const prefixMatch = prefixed.find(([prefix]) => joined.startsWith(prefix));
+out((exact[joined] ?? prefixMatch?.[1] ?? "[]") + "\\n");`,
   );
-  chmodSync(join(binDir, "gh"), 0o755);
-  process.env.PATH = `${binDir}:${originalPath ?? ""}`;
 });
 
 afterEach(() => {
-  process.env.PATH = originalPath;
+  restoreEnv();
   rmSync(binDir, { recursive: true, force: true });
 });
 
@@ -297,6 +322,48 @@ describe("github plugin RPC behavior", () => {
         code: "invalid_input",
       });
     }
+  });
+
+  it("scopes a thread to every repository of its own project", async () => {
+    const checkout = (name: string, remote: string) => {
+      const path = join(binDir, name);
+      execFileSync("git", ["init", "-q", path]);
+      execFileSync("git", ["-C", path, "remote", "add", "origin", remote]);
+      return { type: "local_path", path };
+    };
+    const shared = checkout("shared", "git@github.com:acme/widgets.git");
+    const host = createFakePluginHost({
+      pluginId: "github",
+      settings: { extraRepos: "acme/extra" },
+      sdk: {
+        projects: {
+          list: async () => [
+            { id: "proj-first", sources: [shared] },
+            {
+              id: "proj-second",
+              sources: [
+                shared,
+                checkout("gadgets", "https://github.com/acme/gadgets.git"),
+              ],
+            },
+          ],
+        },
+        threads: {
+          get: async ({ threadId }: { threadId: string }) => ({
+            id: threadId,
+            projectId: threadId === "thr-second" ? "proj-second" : "proj-none",
+          }),
+        },
+      },
+    });
+    await plugin(host.bb);
+
+    await expect(
+      host.harness.callRpc("threadRepos", { threadId: "thr-second" }),
+    ).resolves.toEqual({ repos: ["acme/widgets", "acme/gadgets"] });
+    await expect(
+      host.harness.callRpc("threadRepos", { threadId: "thr-none" }),
+    ).resolves.toEqual({ repos: [] });
   });
 
   it("reports repositories, cached rows, and sync counts as JSON", async () => {
@@ -412,6 +479,7 @@ describe("github plugin RPC behavior", () => {
         trigger: "@",
         projectId: "project-1",
         threadId: "thread-1",
+        experimental_signal: new AbortController().signal,
       }),
     ).toEqual([
       {
@@ -420,11 +488,37 @@ describe("github plugin RPC behavior", () => {
         subtitle: "acme/widgets",
       },
     ]);
+    const callsBeforeCachedResolve = ghCalls().length;
     await expect(
       issueProvider.resolve("acme/widgets#7"),
     ).resolves.toMatchObject({
-      context: expect.stringContaining("Live issue body."),
+      context: expect.stringContaining("Keep the cache synchronized."),
     });
+    const prProvider = harness.registrations.mentionProviders.find(
+      (provider) => provider.id === "pr",
+    );
+    if (prProvider === undefined) {
+      throw new Error("GitHub PR mention provider was not registered");
+    }
+    await expect(prProvider.resolve("acme/widgets#42")).resolves.toMatchObject({
+      context: expect.stringContaining("Normalize every GitHub shape."),
+    });
+    expect(ghCalls().slice(callsBeforeCachedResolve)).toEqual([]);
+
+    await expect(
+      issueProvider.resolve("acme/widgets#99"),
+    ).resolves.toMatchObject({
+      context: expect.stringContaining("Live uncached issue body."),
+    });
+    await expect(prProvider.resolve("acme/widgets#99")).resolves.toMatchObject({
+      context: expect.stringContaining("Live uncached pull body."),
+    });
+    await expect(issueProvider.resolve("acme/widgets#404")).rejects.toThrow();
+    expect(ghCalls().slice(callsBeforeCachedResolve)).toEqual([
+      "issue view 99 -R acme/widgets --json number,title,body,state,author,url",
+      "pr view 99 -R acme/widgets --json number,title,body,state,author,url",
+      "issue view 404 -R acme/widgets --json number,title,body,state,author,url",
+    ]);
     expect(
       harness.realtimeSignals.filter(
         (signal) => signal.channel === "data-changed",

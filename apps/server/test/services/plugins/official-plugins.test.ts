@@ -4,12 +4,12 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  createConnection,
-  getInstalledPluginRegistration,
-  migrate,
+  getInstalledPlugin,
   upsertInstalledPlugin,
+  upsertPluginSourceInstall,
   type DbConnection,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { Logger } from "@bb/logger";
 import { derivePluginId } from "@bb/domain";
 import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
@@ -66,6 +66,8 @@ function createService(args: {
     db: args.db,
     hub: {
       getDaemonSessionIdForHost: () => null,
+      notifyPluginChanged: () => {},
+      onWatchedTargets: () => () => {},
       notifyPluginSignal: () => 0,
       notifySystem: () => {},
     },
@@ -101,8 +103,7 @@ describe("store-installed official plugins", () => {
 
   beforeEach(async () => {
     delete globals.__builtinFixtureLoads;
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-community-plugins-"));
   });
 
@@ -140,14 +141,12 @@ describe("store-installed official plugins", () => {
       catalogEntryId: "fixture",
       status: "running",
     });
-    expect(getInstalledPluginRegistration(db, "builtin-fixture")).toMatchObject(
-      {
-        provenance: "catalog",
-        catalogEntryId: "fixture",
-        sourceKind: "builtin",
-        sourceBuiltinName: "fixture",
-      },
-    );
+    expect(getInstalledPlugin(db, "builtin-fixture")).toMatchObject({
+      provenance: "catalog",
+      catalogEntryId: "fixture",
+      sourceKind: "builtin",
+      sourceBuiltinName: "fixture",
+    });
 
     await service.stop();
     service = createService({
@@ -185,6 +184,13 @@ describe("store-installed official plugins", () => {
         version: "0.1.0",
         enabled: true,
       });
+      upsertPluginSourceInstall(db, {
+        pluginId: "builtin-fixture",
+        sourceId: "bb",
+        sourceName: "bb",
+        installedBy: "user",
+        updatedAt: 1,
+      });
       service = createService({
         db,
         dataDir: join(workDir, "data"),
@@ -193,9 +199,7 @@ describe("store-installed official plugins", () => {
 
       await service.start();
 
-      expect(
-        getInstalledPluginRegistration(db, "builtin-fixture"),
-      ).toMatchObject({
+      expect(getInstalledPlugin(db, "builtin-fixture")).toMatchObject({
         provenance: "catalog",
         catalogEntryId: "fixture",
         catalogMarketplaceName: "bb-official",

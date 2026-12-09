@@ -11,7 +11,6 @@ import {
   completedTurnDisplaySchema,
   describeUiPreference,
   experimentKeySchema,
-  experimentsSchema,
   isUiPreferenceKey,
   parseUiPreferenceValue,
   UI_PREFERENCE_KEYS,
@@ -20,19 +19,24 @@ import {
   type AppSettings,
   type AppShortcut,
   type CompletedTurnDisplay,
-  type Experiments,
+  type ExperimentUpdates,
   type UiPreferenceKey,
   type UiPreferenceValue,
 } from "@bb/domain";
 import { BbHttpError } from "@bb/sdk";
 import type {
   SystemAiServicesResponse,
+  SystemCliCommandStatus,
   SystemProviderInfo,
 } from "@bb/server-contract";
 import { action } from "../action.js";
 import { createCliBbSdk } from "../client.js";
+import {
+  outputJson,
+  printJsonResult,
+  reportCommandResult,
+} from "../command-result.js";
 import { columnWidths, printBorderlessTable } from "../table.js";
-import { outputJson } from "./helpers.js";
 import { resolveMachineHostId, resolveMachineTargetOption } from "./machine.js";
 
 interface JsonOptions {
@@ -41,6 +45,27 @@ interface JsonOptions {
 
 interface AiServiceSetOptions extends JsonOptions {
   plugin?: string;
+}
+
+function describeCliCommandStatus(status: SystemCliCommandStatus): string {
+  if (!status.supported) {
+    return "The bb CLI can be installed for use outside bb only by an installed bb. Start bb with npx bb-app or the desktop app.";
+  }
+  if (status.installedPath !== null) {
+    return status.onPath
+      ? `The bb CLI is installed at ${status.installedPath} for use outside bb.`
+      : `The bb CLI is installed at ${status.installedPath}, but its folder is not on your PATH. Add the folder to your PATH to use bb outside bb.`;
+  }
+  if (status.shadowedBy === null) {
+    return "The bb CLI is not installed for use outside bb. Run bb settings cli-command install to add it.";
+  }
+  if (status.shadowedBy.source === "npm") {
+    return `bb is already on your PATH at ${status.shadowedBy.path}, installed by npm.`;
+  }
+  if (status.shadowedBy.source === "machine") {
+    return `The bb machine on this computer added a bb at ${status.shadowedBy.path} that can run an older bb. Run bb settings cli-command install to replace it with this one.`;
+  }
+  return `The bb CLI is not installed for use outside bb. Another bb at ${status.shadowedBy.path} comes first on your PATH.`;
 }
 
 function requireAiTask(input: string): AiTask {
@@ -165,6 +190,7 @@ interface ProviderCompletedTurnDisplayEntry {
 }
 
 interface UsageOptions extends JsonOptions {
+  refresh?: boolean;
   host?: string;
   machine?: string;
 }
@@ -224,16 +250,18 @@ function updateGeneralSetting(
     );
   }
 
+  let message: string | null = null;
   for (const candidate of generalSettingValueCandidates(value)) {
     const updated = appSettingsSchema.strip().safeParse({
       ...settings,
       [settingKey.data]: candidate,
     });
     if (updated.success) return updated.data;
+    message ??= updated.error.issues[0]?.message ?? null;
   }
 
   throw new Error(
-    `Invalid value '${value}' for '${settingKey.data}'. Booleans take true, false, on, or off, null clears a nullable setting, and structured values take JSON.`,
+    `Invalid value '${value}' for '${settingKey.data}'${message === null ? "" : `: ${message}`}. Booleans take true, false, on, or off, null clears a nullable setting, and structured values take JSON.`,
   );
 }
 
@@ -313,20 +341,13 @@ function requireKnownProvider(
   );
 }
 
-function updateExperiment(
-  experiments: Experiments,
-  key: string,
-  value: string,
-): Experiments {
+function experimentUpdate(key: string, value: string): ExperimentUpdates {
   const enabled = parseBoolean(value);
   const experimentKey = experimentKeySchema.safeParse(key);
   if (!experimentKey.success) {
     throw new Error(`Unknown experiment '${key}'.`);
   }
-  return experimentsSchema.parse({
-    ...experiments,
-    [experimentKey.data]: enabled,
-  });
+  return { [experimentKey.data]: enabled };
 }
 
 function requireUiPreferenceKey(key: string): UiPreferenceKey {
@@ -355,7 +376,7 @@ function parseUiPreferenceInput<Key extends UiPreferenceKey>(
     message = parsed.message;
   }
   throw new Error(
-    `Invalid value '${value}' for '${key}': ${message}. Lists and null take JSON; plain strings may be unquoted.`,
+    `Invalid value '${value}' for '${key}': ${message}. Lists, maps and null take JSON; plain strings may be unquoted.`,
   );
 }
 
@@ -378,8 +399,7 @@ export function registerSettingsCommands(
     .action(
       action(async (opts: JsonOptions) => {
         const result = await createCliBbSdk(getUrl()).system.config();
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+        printJsonResult(result);
       }),
     );
 
@@ -451,15 +471,25 @@ export function registerSettingsCommands(
         const result = await createCliBbSdk(getUrl()).system.testAiService({
           task: task.data,
         });
-        if (outputJson(opts, result)) return;
-        if (result.ok) {
-          console.log(
-            `${result.displayName} (${result.durationMs}ms): ${result.text}`,
-          );
-          return;
-        }
-        console.log(`Failed after ${result.durationMs}ms: ${result.message}`);
-        process.exitCode = 1;
+        reportCommandResult(
+          opts,
+          result,
+          result.ok
+            ? {
+                text: [
+                  `${result.displayName} (${result.durationMs}ms): ${result.text}`,
+                ],
+                failure: null,
+              }
+            : {
+                text: [],
+                failure: {
+                  message: `Failed after ${result.durationMs}ms: ${result.message}`,
+                  code: "ai_service_test_failed",
+                  hint: null,
+                },
+              },
+        );
       }),
     );
 
@@ -476,6 +506,23 @@ export function registerSettingsCommands(
         );
         if (outputJson(opts, result)) return;
         console.log(`${key} updated`);
+      }),
+    );
+
+  settings
+    .command("replay-onboarding")
+    .description("Show the first-run setup guide again")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (opts: JsonOptions) => {
+        const sdk = createCliBbSdk(getUrl());
+        const config = await sdk.system.config();
+        const result = await sdk.system.updateGeneralSettings({
+          ...config.generalSettings,
+          onboardingCompletedAt: null,
+        });
+        if (outputJson(opts, result)) return;
+        console.log("The setup guide is showing again");
       }),
     );
 
@@ -571,12 +618,15 @@ export function registerSettingsCommands(
         const { preferences } =
           await createCliBbSdk(getUrl()).system.uiPreferences.list();
         const entry = preferences[key];
-        if (outputJson(opts, { key, ...entry })) return;
-        console.log(JSON.stringify(entry.value));
+        reportCommandResult(
+          opts,
+          { key, ...entry },
+          { text: [JSON.stringify(entry.value)], failure: null },
+        );
       }),
     );
   ui.command("set <key> <value>")
-    .description("Set a UI preference; lists and null take JSON")
+    .description("Set a UI preference; lists, maps and null take JSON")
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(async (keyInput: string, value: string, opts: JsonOptions) => {
@@ -653,9 +703,8 @@ export function registerSettingsCommands(
     .action(
       action(async (key: string, value: string, opts: JsonOptions) => {
         const sdk = createCliBbSdk(getUrl());
-        const config = await sdk.system.config();
         const result = await sdk.system.updateExperiments(
-          updateExperiment(config.experiments, key, value),
+          experimentUpdate(key, value),
         );
         if (outputJson(opts, result)) return;
         console.log(`${key} updated`);
@@ -695,8 +744,7 @@ export function registerSettingsCommands(
           bindings: config.keybindings,
           overrides: config.keybindingOverrides,
         };
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+        printJsonResult(result);
       }),
     );
   keyboard
@@ -773,6 +821,7 @@ export function registerSettingsCommands(
   settings
     .command("usage")
     .description("Show provider usage limits")
+    .option("--refresh", "Fetch fresh usage instead of a cached result")
     .option(
       "--machine <id-or-name>",
       "Machine whose provider usage should be shown",
@@ -789,11 +838,11 @@ export function registerSettingsCommands(
                 serverUrl: getUrl(),
                 target,
               });
-        const result = await createCliBbSdk(getUrl()).system.usageLimits(
-          hostId === undefined ? {} : { hostId },
-        );
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+        const result = await createCliBbSdk(getUrl()).system.usageLimits({
+          hostId,
+          refresh: opts.refresh,
+        });
+        printJsonResult(result);
       }),
     );
 
@@ -807,8 +856,55 @@ export function registerSettingsCommands(
         const result = await createCliBbSdk(getUrl()).system.version({
           force: opts.force,
         });
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+        printJsonResult(result);
+      }),
+    );
+
+  const cliCommand = settings
+    .command("cli-command")
+    .description(
+      "Install the bb CLI for use outside bb, on the computer that runs the bb server",
+    );
+  cliCommand
+    .command("show", { isDefault: true })
+    .description("Show whether the bb CLI is installed for use outside bb")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (opts: JsonOptions) => {
+        const status =
+          await createCliBbSdk(getUrl()).system.experimental_cliCommand();
+        if (outputJson(opts, status)) return;
+        console.log(describeCliCommandStatus(status));
+      }),
+    );
+  cliCommand
+    .command("install")
+    .description("Link the bb CLI into a folder on PATH")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (opts: JsonOptions) => {
+        const status =
+          await createCliBbSdk(
+            getUrl(),
+          ).system.experimental_installCliCommand();
+        if (outputJson(opts, status)) return;
+        console.log(describeCliCommandStatus(status));
+      }),
+    );
+  cliCommand
+    .command("remove")
+    .description("Take the bb CLI that bb installed off PATH")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (opts: JsonOptions) => {
+        const status =
+          await createCliBbSdk(getUrl()).system.experimental_removeCliCommand();
+        if (outputJson(opts, status)) return;
+        console.log(
+          status.installedPath === null
+            ? "Removed the bb CLI from your PATH."
+            : describeCliCommandStatus(status),
+        );
       }),
     );
 

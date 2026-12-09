@@ -11,7 +11,7 @@ import {
 } from "../../src/data/sessions.js";
 import { getHost, upsertHost } from "../../src/data/hosts.js";
 import { hostDaemonSessions } from "../../src/schema.js";
-import { createMigratedConnection } from "../helpers/migrated-connection.js";
+import { createMigratedConnection } from "../../src/testing.js";
 
 function setup() {
   const db = createMigratedConnection();
@@ -47,6 +47,26 @@ describe("sessions", () => {
     const seenAtClose = getHost(db, host.id)?.lastSeenAt ?? null;
     expect(seenAtClose).not.toBeNull();
     expect(seenAtClose!).toBeGreaterThanOrEqual(seenAtHeartbeat!);
+  });
+
+  it("rolls back the lease renewal if updating host liveness fails", () => {
+    const { db, host } = setup();
+    const session = openSession(db, {
+      hostId: host.id,
+      instanceId: "inst-1",
+      hostName: "test-host",
+      dataDir: "/tmp/test-host-data",
+      protocolVersion: 1,
+      heartbeatIntervalMs: 5_000,
+      leaseTimeoutMs: 30_000,
+    });
+    db.$client.exec(`CREATE TRIGGER reject_host_liveness BEFORE UPDATE ON hosts
+      BEGIN SELECT RAISE(ABORT, 'host update failed'); END`);
+    expect(() =>
+      heartbeatSession(db, session.id, session.leaseExpiresAt + 10_000),
+    ).toThrow("host update failed");
+    expect(getSessionById(db, { sessionId: session.id })).toEqual(session);
+    db.$client.close();
   });
 
   it("closes a session", () => {

@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { WorkspaceError } from "bb-environment-provider-host/git";
 import { describe, expect, it } from "vitest";
 import {
@@ -88,7 +89,12 @@ describe("managed worktree paths", () => {
         sourcePath: "/Users/me/code/Repo With Space",
       }),
     ).toBe(
-      "/Users/me/.bb/plugin-data/worktrees/thr_123-2/Repo-With-Space-7373994537587106",
+      join(
+        "/Users/me/.bb/plugin-data",
+        "worktrees",
+        "thr_123-2",
+        "Repo-With-Space-7373994537587106",
+      ),
     );
   });
 
@@ -104,11 +110,10 @@ describe("managed worktree paths", () => {
   it("accepts only safe discovered child segments", () => {
     expect(
       resolveWorktreeChildPath({
-        dataDir: "/tmp/data",
-        pathKey: "thr_123",
+        environmentRoot: join("/tmp/data", "worktrees", "thr_123"),
         childName: "repo-0123456789abcdef",
       }),
-    ).toBe("/tmp/data/worktrees/thr_123/repo-0123456789abcdef");
+    ).toBe(join("/tmp/data", "worktrees", "thr_123", "repo-0123456789abcdef"));
     for (const childName of [
       ".",
       "..",
@@ -118,8 +123,7 @@ describe("managed worktree paths", () => {
     ]) {
       expect(() =>
         resolveWorktreeChildPath({
-          dataDir: "/tmp/data",
-          pathKey: "thr_123",
+          environmentRoot: join("/tmp/data", "worktrees", "thr_123"),
           childName,
         }),
       ).toThrowError(WorkspaceError);

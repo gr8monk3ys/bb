@@ -28,8 +28,10 @@ function createProcessOps(
   return {
     isRunning: vi.fn(() => true),
     kill: vi.fn(),
-    readCommand: vi.fn(async () => "node /opt/bb/bb-app.js start"),
-    readElapsedSeconds: vi.fn(async () => 30 * 60),
+    readIdentity: vi.fn(async () => ({
+      command: "node /opt/bb/bb-app.js start",
+      startedAt: Date.now() - 30 * 60_000,
+    })),
     waitForExit: vi.fn(async () => true),
     ...overrides,
   };
@@ -97,17 +99,6 @@ describe("readForeignRuntimeDetails", () => {
       }),
     ).resolves.toBeNull();
   });
-
-  it("returns null for a bb that writes no runtime file", async () => {
-    const dataDir = await createDataDir();
-
-    await expect(
-      readForeignRuntimeDetails({
-        dataDir,
-        serverUrl: "http://127.0.0.1:38886",
-      }),
-    ).resolves.toBeNull();
-  });
 });
 
 describe("stopForeignRuntime", () => {
@@ -132,9 +123,10 @@ describe("stopForeignRuntime", () => {
     const dataDir = await createDataDir();
     await writeRuntimeFile({ dataDir });
     const processOps = createProcessOps({
-      readCommand: vi.fn(
-        async () => "node packages/bb-app/dist/bb-app.js start",
-      ),
+      readIdentity: vi.fn(async () => ({
+        command: "node packages/bb-app/dist/bb-app.js start",
+        startedAt: Date.now() - 30 * 60_000,
+      })),
     });
 
     await expect(
@@ -152,7 +144,10 @@ describe("stopForeignRuntime", () => {
     const dataDir = await createDataDir();
     await writeRuntimeFile({ dataDir });
     const processOps = createProcessOps({
-      readElapsedSeconds: vi.fn(async () => 5),
+      readIdentity: vi.fn(async () => ({
+        command: "node /opt/bb/bb-app.js start",
+        startedAt: Date.now() - 5_000,
+      })),
     });
 
     await expect(
@@ -225,9 +220,10 @@ describe("stopForeignRuntime", () => {
     const dataDir = await createDataDir();
     await writeRuntimeFile({ dataDir });
     const processOps = createProcessOps({
-      readCommand: vi.fn(
-        async () => "/Applications/Mail.app/Contents/MacOS/Mail",
-      ),
+      readIdentity: vi.fn(async () => ({
+        command: "/Applications/Mail.app/Contents/MacOS/Mail",
+        startedAt: Date.now() - 30 * 60_000,
+      })),
     });
 
     await expect(

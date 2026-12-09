@@ -1,21 +1,61 @@
-import type { TimelineRow } from "@bb/server-contract";
-import {
-  isExternalUserBoundaryForTurn,
-  type ExternalUserBoundaryMessage,
-  type ExternalUserBoundaryTurnSpan,
-} from "@bb/thread-view";
+import { threadEventJoinsRunningTurn } from "@bb/thread-view";
 import {
   getDatabaseDataVersion,
-  getFirstParentedTimelineBoundarySequence,
   getThreadEventRewriteGeneration,
-  hasTimelineGroupingContextRowsInRange,
+  hasTimelineGroupingContextChangesInRange,
   listTimelineOrderingContext,
   type DbConnection,
+  type StoredEventRow,
 } from "@bb/db";
+import { decodeStoredEventRowCached } from "./stored-event-decode-cache.js";
 
-interface TimelineGroupingContext {
-  orderingBoundarySequence: number | null;
+export interface TimelineClientRequestContext {
+  acceptedSequences: readonly number[];
+  requestedSequences: readonly number[];
+}
+
+export interface TimelineTurnBlock {
+  completionSequence: number | null;
+  startedSequence: number;
+  turnId: string;
+}
+
+export function rootTurnRunningAtSequence(
+  turnBlocks: readonly TimelineTurnBlock[],
+  sequence: number,
+): TimelineTurnBlock | null {
+  let running: TimelineTurnBlock | null = null;
+  for (const block of turnBlocks) {
+    if (block.startedSequence >= sequence) continue;
+    if (
+      block.completionSequence !== null &&
+      block.completionSequence < sequence
+    ) {
+      continue;
+    }
+    if (running === null || block.startedSequence > running.startedSequence) {
+      running = block;
+    }
+  }
+  return running;
+}
+
+export function rootTurnJoinedByThreadRow(
+  db: DbConnection,
+  row: StoredEventRow,
+  turnBlocks: readonly TimelineTurnBlock[],
+): TimelineTurnBlock | null {
+  return row.turnId === null &&
+    threadEventJoinsRunningTurn(decodeStoredEventRowCached(db, row))
+    ? rootTurnRunningAtSequence(turnBlocks, row.sequence)
+    : null;
+}
+
+export interface TimelineGroupingContext {
+  turnBlocks: readonly TimelineTurnBlock[];
   acceptedTurnIds: ReadonlyMap<string, string>;
+  clientRequestIdsBySequence: ReadonlyMap<number, string>;
+  clientRequests: ReadonlyMap<string, TimelineClientRequestContext>;
 }
 
 interface TimelineGroupingContextArgs {
@@ -24,11 +64,24 @@ interface TimelineGroupingContextArgs {
   threadId: string;
 }
 
+type TimelineOrderingContextRow = ReturnType<
+  typeof listTimelineOrderingContext
+>[number];
+
+interface TimelineOrderingContextLog {
+  dataVersion: number;
+  generation: number;
+  rows: TimelineOrderingContextRow[];
+  threadId: string;
+  throughSequence: number;
+}
+
 interface TimelineGroupingContextEntry {
   context: TimelineGroupingContext;
   dataVersion: number;
   generation: number;
   maxSeq: number;
+  threadId: string;
 }
 
 const GROUPING_CONTEXT_KEY_LIMIT = 128;
@@ -40,8 +93,91 @@ const orderingContexts = new WeakMap<
   Map<string, TimelineGroupingContextEntry[]>
 >();
 
+const orderingContextLogs = new WeakMap<
+  DbConnection,
+  Map<string, TimelineOrderingContextLog>
+>();
+
 export function clearTimelineOrderingContextCache(db: DbConnection): void {
   orderingContexts.delete(db);
+  orderingContextLogs.delete(db);
+}
+
+export function forgetTimelineGroupingContexts(
+  db: DbConnection,
+  threadId: string,
+): void {
+  const contexts = orderingContexts.get(db);
+  if (contexts !== undefined) {
+    for (const [key, entries] of contexts) {
+      if (entries[0]?.threadId === threadId) contexts.delete(key);
+    }
+  }
+  const logs = orderingContextLogs.get(db);
+  if (logs !== undefined) {
+    for (const [key, log] of logs) {
+      if (log.threadId === threadId) logs.delete(key);
+    }
+  }
+}
+
+function sequenceCut(
+  rows: readonly TimelineOrderingContextRow[],
+  maxSeq: number,
+): number {
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (rows[middle]!.sequence <= maxSeq) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+function listOrderingContextRows(
+  db: DbConnection,
+  args: TimelineGroupingContextArgs,
+  key: string,
+  generation: number,
+  dataVersion: number,
+): readonly TimelineOrderingContextRow[] {
+  let logs = orderingContextLogs.get(db);
+  if (logs === undefined) {
+    logs = new Map();
+    orderingContextLogs.set(db, logs);
+  }
+  let log = logs.get(key);
+  logs.delete(key);
+  if (
+    log === undefined ||
+    log.generation !== generation ||
+    log.dataVersion !== dataVersion
+  ) {
+    log = {
+      dataVersion,
+      generation,
+      rows: [],
+      threadId: args.threadId,
+      throughSequence: args.sequenceStart - 1,
+    };
+  }
+  if (log.throughSequence < args.maxSeq) {
+    log.rows.push(
+      ...listTimelineOrderingContext(db, {
+        maxSeq: args.maxSeq,
+        sequenceStart: log.throughSequence + 1,
+        threadId: args.threadId,
+      }),
+    );
+    log.throughSequence = args.maxSeq;
+  }
+  logs.set(key, log);
+  if (logs.size > GROUPING_CONTEXT_KEY_LIMIT) {
+    logs.delete(logs.keys().next().value!);
+  }
+  const cut = sequenceCut(log.rows, args.maxSeq);
+  return cut === log.rows.length ? log.rows : log.rows.slice(0, cut);
 }
 
 function nearestEntry(
@@ -72,28 +208,17 @@ function findReusableEntry(
 ): TimelineGroupingContextEntry | undefined {
   const exact = entries.find((entry) => entry.maxSeq === args.maxSeq);
   if (exact !== undefined) return exact;
-  const below = nearestEntry(entries, args.maxSeq, "below");
-  if (
-    below !== undefined &&
-    !hasTimelineGroupingContextRowsInRange(db, {
-      afterSequence: below.maxSeq,
+  for (const side of ["below", "above"] as const) {
+    const entry = nearestEntry(entries, args.maxSeq, side);
+    if (entry === undefined) continue;
+    const changed = hasTimelineGroupingContextChangesInRange(db, {
+      afterSequence: Math.min(entry.maxSeq, args.maxSeq),
       threadId: args.threadId,
-      throughSequence: args.maxSeq,
-    })
-  ) {
-    below.maxSeq = args.maxSeq;
-    return below;
-  }
-  const above = nearestEntry(entries, args.maxSeq, "above");
-  if (
-    above !== undefined &&
-    !hasTimelineGroupingContextRowsInRange(db, {
-      afterSequence: args.maxSeq,
-      threadId: args.threadId,
-      throughSequence: above.maxSeq,
-    })
-  ) {
-    return above;
+      throughSequence: Math.max(entry.maxSeq, args.maxSeq),
+    });
+    if (changed) continue;
+    if (side === "below") entry.maxSeq = args.maxSeq;
+    return entry;
   }
   return undefined;
 }
@@ -123,9 +248,17 @@ export function getTimelineGroupingContext(
     ]);
     return reusable.context;
   }
-  const context = computeTimelineGroupingContext(db, args);
+  const context = computeTimelineGroupingContext(
+    listOrderingContextRows(db, args, key, generation, dataVersion),
+  );
   cache.set(key, [
-    { context, dataVersion, generation, maxSeq: args.maxSeq },
+    {
+      context,
+      dataVersion,
+      generation,
+      maxSeq: args.maxSeq,
+      threadId: args.threadId,
+    },
     ...entries.slice(0, GROUPING_CONTEXT_ENTRIES_PER_KEY - 1),
   ]);
   if (cache.size > GROUPING_CONTEXT_KEY_LIMIT) {
@@ -134,117 +267,74 @@ export function getTimelineGroupingContext(
   return context;
 }
 
+function clientRequestContext(
+  clientRequests: Map<
+    string,
+    { acceptedSequences: number[]; requestedSequences: number[] }
+  >,
+  requestId: string,
+): { acceptedSequences: number[]; requestedSequences: number[] } {
+  let request = clientRequests.get(requestId);
+  if (request === undefined) {
+    request = { acceptedSequences: [], requestedSequences: [] };
+    clientRequests.set(requestId, request);
+  }
+  return request;
+}
+
 function computeTimelineGroupingContext(
-  db: DbConnection,
-  args: TimelineGroupingContextArgs,
+  context: readonly TimelineOrderingContextRow[],
 ): TimelineGroupingContext {
-  const context = listTimelineOrderingContext(db, args);
-  const spans = new Map<string, ExternalUserBoundaryTurnSpan>();
-  const accepted = new Map<string, { sequence: number; turnId: string }>();
+  const turnBlocks = new Map<string, TimelineTurnBlock>();
+  const acceptedTurnIds = new Map<string, string>();
+  const clientRequestIdsBySequence = new Map<number, string>();
+  const clientRequests = new Map<
+    string,
+    { acceptedSequences: number[]; requestedSequences: number[] }
+  >();
   for (const row of context) {
+    if (row.type === "client/turn/requested" && row.requestId !== null) {
+      clientRequestContext(
+        clientRequests,
+        row.requestId,
+      ).requestedSequences.push(row.sequence);
+      clientRequestIdsBySequence.set(row.sequence, row.requestId);
+    }
     if (row.turnId === null) continue;
     if (row.type === "turn/input/accepted" && row.clientRequestId !== null) {
-      accepted.set(row.clientRequestId, {
-        sequence: row.sequence,
-        turnId: row.turnId,
-      });
+      acceptedTurnIds.set(row.clientRequestId, row.turnId);
+      clientRequestIdsBySequence.set(row.sequence, row.clientRequestId);
+      clientRequestContext(
+        clientRequests,
+        row.clientRequestId,
+      ).acceptedSequences.push(row.sequence);
     }
     if (
       row.type === "turn/started" &&
       row.parentToolCallId === null &&
-      !spans.has(row.turnId)
+      !turnBlocks.has(row.turnId)
     ) {
-      spans.set(row.turnId, {
+      turnBlocks.set(row.turnId, {
         completionSequence: null,
-        sequenceStart: row.sequence,
+        startedSequence: row.sequence,
         turnId: row.turnId,
       });
     }
-    const span = spans.get(row.turnId);
+    const block = turnBlocks.get(row.turnId);
     if (
-      span !== undefined &&
+      block !== undefined &&
       row.type === "turn/completed" &&
-      span.completionSequence === null
+      block.completionSequence === null
     ) {
-      span.completionSequence = row.sequence;
-    }
-  }
-  const requests = context.filter(
-    (row) => row.type === "client/turn/requested" && row.requestId !== null,
-  );
-  for (const row of requests) {
-    const acceptance = accepted.get(row.requestId!);
-    const span = acceptance === undefined ? undefined : spans.get(acceptance.turnId);
-    if (span !== undefined) {
-      span.sequenceStart = Math.min(span.sequenceStart, row.sequence);
-    }
-  }
-  let boundary = getFirstParentedTimelineBoundarySequence(db, args) ?? Infinity;
-  const orderedSpans = [...spans.values()].sort(
-    (left, right) => left.sequenceStart - right.sequenceStart,
-  );
-  let nextSpan = 0;
-  let longest: ExternalUserBoundaryTurnSpan | null = null;
-  let secondLongest: ExternalUserBoundaryTurnSpan | null = null;
-  const spanEnd = (span: ExternalUserBoundaryTurnSpan | null): number =>
-    span === null ? -Infinity : (span.completionSequence ?? Infinity);
-  for (const row of requests) {
-    if (row.initiator !== "user" || row.hasInput !== 1) continue;
-    const acceptance = accepted.get(row.requestId!);
-    const steered =
-      acceptance !== undefined &&
-      row.expectedTurnId !== null &&
-      acceptance.turnId === row.expectedTurnId;
-    const message: ExternalUserBoundaryMessage = {
-      sequence: steered ? acceptance.sequence : row.sequence,
-      turnId: acceptance?.turnId ?? row.expectedTurnId,
-    };
-    if (message.sequence >= boundary) break;
-    while (
-      nextSpan < orderedSpans.length &&
-      orderedSpans[nextSpan]!.sequenceStart < message.sequence
-    ) {
-      const span = orderedSpans[nextSpan]!;
-      if (spanEnd(span) > spanEnd(longest)) {
-        secondLongest = longest;
-        longest = span;
-      } else if (spanEnd(span) > spanEnd(secondLongest)) {
-        secondLongest = span;
-      }
-      nextSpan += 1;
-    }
-    const candidate =
-      longest !== null && longest.turnId === message.turnId
-        ? secondLongest
-        : longest;
-    if (candidate !== null && isExternalUserBoundaryForTurn(candidate, message)) {
-      boundary = message.sequence;
-      break;
+      block.completionSequence = row.sequence;
     }
   }
   return {
-    orderingBoundarySequence: Number.isFinite(boundary) ? boundary : null,
-    acceptedTurnIds: new Map(
-      [...accepted].map(([requestId, entry]) => [requestId, entry.turnId]),
+    acceptedTurnIds,
+    clientRequestIdsBySequence,
+    clientRequests,
+    turnBlocks: [...turnBlocks.values()].sort(
+      (left, right) => left.startedSequence - right.startedSequence,
     ),
   };
-}
-
-export function orderTimelineRowsUsingContext(
-  rows: readonly TimelineRow[],
-  boundary: number | null,
-): TimelineRow[] {
-  if (boundary === null) return [...rows];
-  const index = rows.findIndex((row) => row.sourceSeqStart >= boundary);
-  if (index < 0) return [...rows];
-  return [
-    ...rows.slice(0, index),
-    ...rows
-      .slice(index)
-      .sort(
-        (left, right) =>
-          left.sourceSeqStart - right.sourceSeqStart ||
-          left.sourceSeqEnd - right.sourceSeqEnd,
-      ),
-  ];
 }

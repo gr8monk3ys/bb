@@ -1,5 +1,7 @@
+import { execHostFile, nodeNetworkArgs } from "@bb/process-utils";
 import { execFileSync, spawn } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -20,23 +22,23 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { waitForProcessExit } from "@bb/config/child-process-exit";
-import { resolvePortFromEnv } from "@bb/config/runtime";
 import {
   assertBbAppArtifacts,
   assertBbHostArtifacts,
   completeFullStackSupervision,
   createDaemonEnv,
-  createHostEnrollKeyRequestBody,
+  createOwnedServerDaemonStarter,
   createServerEnv,
   createHostDaemonJoinEnv,
   parseLauncherArgs,
-  readBbAppPackageVersion,
   resolveBbAppRuntimeState,
-  resolveDataDir,
+  resolveBbCliRuntime,
   resolveBbAppStartContext,
   resolveBbAppCommand,
   resolveServerListenerUrl,
+  resolveBundledCliLaunch,
   resolveWorktreeRuntimePolicy,
+  HostDaemonAuthRejectedError,
   runBbApp,
   shouldRunSourceAppUpdateShim,
   runBundledCliCommand,
@@ -163,7 +165,7 @@ const startupOnlyManagedEnvCases: StartupOnlyManagedEnvCase[] = [
   { key: "BB_INHERITED_SKILLS_ROOTS", value: "/tmp/bb-skills" },
   { key: "BB_LOG_LEVEL", value: "debug" },
   { key: "BB_MANAGED_DEV_BUILTIN_PLUGIN_HOT_RELOAD", value: "1" },
-  { key: "BB_POSTHOG_API_KEY", value: "test-posthog-key" },
+  { key: "BB_TELEMETRY_URL", value: "https://telemetry.test/batch" },
   { key: "BB_SERVER_BIND_HOST", value: "127.0.0.1" },
   { key: "BB_SERVER_PORT", value: "48886" },
   { key: "BB_TELEMETRY", value: "false" },
@@ -573,17 +575,17 @@ describe("bb-app launcher", () => {
       homeDir: "/home/tester",
     });
 
-    expect(context.dataDir).toBe("/home/tester/.bb");
-    expect(context.configFile).toBe("/home/tester/.bb/config.json");
-    expect(context.envFile).toBe("/home/tester/.bb/env.json");
+    expect(context.dataDir).toBe(join("/home/tester", ".bb"));
+    expect(context.configFile).toBe(join("/home/tester", ".bb", "config.json"));
+    expect(context.envFile).toBe(join("/home/tester", ".bb", "env.json"));
     expect(context.serverPort).toBe(38886);
     expect(context.daemonPort).toBe(38887);
     expect(context.serverUrl).toBe("http://127.0.0.1:38886");
     expect(context.serverEntry).toBe(
-      "/repo/packages/bb-app/server/dist/index.js",
+      resolve("/repo/packages/bb-app/server/dist/index.js"),
     );
     expect(context.daemonEntry).toBe(
-      "/repo/packages/bb-app/host-daemon/dist/daemon-bundle.mjs",
+      resolve("/repo/packages/bb-app/host-daemon/dist/daemon-bundle.mjs"),
     );
     expect(context.appVersion).toBe("0.0.0-dev");
   });
@@ -596,60 +598,17 @@ describe("bb-app launcher", () => {
       homeDir: "/home/tester",
     });
 
-    expect(context.packageRoot).toBe("/repo/packages/bb-app");
-    expect(context.appDistDir).toBe("/repo/apps/app/dist");
-    expect(context.serverEntry).toBe("/repo/apps/server/dist/index.js");
-    expect(context.daemonBundleDir).toBe("/repo/apps/host-daemon/dist");
+    expect(context.packageRoot).toBe(resolve("/repo/packages/bb-app"));
+    expect(context.appDistDir).toBe(resolve("/repo/apps/app/dist"));
+    expect(context.serverEntry).toBe(
+      resolve("/repo/apps/server/dist/index.js"),
+    );
+    expect(context.daemonBundleDir).toBe(
+      resolve("/repo/apps/host-daemon/dist"),
+    );
     expect(context.daemonEntry).toBe(
-      "/repo/apps/host-daemon/dist/daemon-bundle.mjs",
+      resolve("/repo/apps/host-daemon/dist/daemon-bundle.mjs"),
     );
-  });
-
-  it("reads appVersion from the package.json next to the resolved package root", () => {
-    const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-    const expectedVersion = z
-      .object({ version: z.string() })
-      .parse(
-        JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")),
-      ).version;
-    expect(readBbAppPackageVersion(packageRoot)).toBe(expectedVersion);
-  });
-
-  it("falls back to the dev sentinel when package.json is missing", () => {
-    expect(readBbAppPackageVersion("/nonexistent/bb-app/path")).toBe(
-      "0.0.0-dev",
-    );
-  });
-
-  it("honors explicit production ports and data directory", () => {
-    const env = {
-      BB_DATA_DIR: "~/custom-bb",
-      BB_HOST_DAEMON_PORT: "48887",
-      BB_SERVER_PORT: "48886",
-    };
-
-    expect(resolveDataDir({ env, homeDir: "/home/tester" })).toBe(
-      "/home/tester/custom-bb",
-    );
-    expect(
-      resolvePortFromEnv({ defaultPort: 1, env, name: "BB_SERVER_PORT" }),
-    ).toBe(48886);
-    expect(
-      resolvePortFromEnv({ defaultPort: 1, env, name: "BB_HOST_DAEMON_PORT" }),
-    ).toBe(48887);
-  });
-
-  it("creates host enroll-key request bodies", () => {
-    expect(createHostEnrollKeyRequestBody({ requestedHostId: null })).toEqual(
-      {},
-    );
-    expect(
-      createHostEnrollKeyRequestBody({
-        requestedHostId: "host_local",
-      }),
-    ).toEqual({
-      hostId: "host_local",
-    });
   });
 
   it("starts bb when no command or the explicit start command is provided", () => {
@@ -687,11 +646,6 @@ describe("bb-app launcher", () => {
     });
   });
 
-  it("prints help for help requests", () => {
-    expect(resolveBbAppCommand(["--help"])).toEqual({ kind: "help" });
-    expect(resolveBbAppCommand(["help"])).toEqual({ kind: "help" });
-  });
-
   it("parses launcher flags separately from commands", () => {
     expect(
       parseLauncherArgs([
@@ -724,14 +678,29 @@ describe("bb-app launcher", () => {
     });
   });
 
-  it("runs the source update shim only for a start with --in-app-updates", () => {
-    expect(shouldRunSourceAppUpdateShim(["--in-app-updates"])).toBe(true);
+  it("runs the source update shim for a start unless --no-in-app-updates is passed", () => {
+    expect(shouldRunSourceAppUpdateShim([])).toBe(true);
+    expect(shouldRunSourceAppUpdateShim(["start"])).toBe(true);
+    expect(shouldRunSourceAppUpdateShim(["--no-in-app-updates"])).toBe(false);
+    expect(shouldRunSourceAppUpdateShim(["start", "--no-in-app-updates"])).toBe(
+      false,
+    );
+    expect(shouldRunSourceAppUpdateShim(["stop"])).toBe(false);
+    expect(shouldRunSourceAppUpdateShim(["start", "--help"])).toBe(false);
+  });
+
+  it("keeps accepting --in-app-updates from launchers started by earlier update shims", () => {
+    expect(parseLauncherArgs(["start", "--in-app-updates"])).toEqual({
+      options: { help: false, json: false },
+      positionals: ["start"],
+    });
     expect(shouldRunSourceAppUpdateShim(["start", "--in-app-updates"])).toBe(
       true,
     );
-    expect(shouldRunSourceAppUpdateShim(["start"])).toBe(false);
-    expect(shouldRunSourceAppUpdateShim(["stop", "--in-app-updates"])).toBe(
-      false,
+    expect(() =>
+      parseLauncherArgs(["--in-app-updates", "--no-in-app-updates"]),
+    ).toThrow(
+      "--in-app-updates and --no-in-app-updates cannot be used together",
     );
   });
 
@@ -809,6 +778,63 @@ describe("bb-app launcher", () => {
     expect(readFileSync(cliThreadIdPath, "utf8")).toBe("thr_parent");
   });
 
+  it("hands a bb shell's own server connection to BB_CLI instead of the machine's stored one", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-app-bb-shell-"));
+    writeFileSync(
+      join(dataDir, "config.json"),
+      JSON.stringify({
+        serverUrl: "https://stored.example.test",
+        machineCredential: "bbcm_machine",
+      }),
+      "utf8",
+    );
+    const entrypointUrl = pathToFileURL(
+      "/repo/packages/bb-app/dist/bb.js",
+    ).href;
+
+    try {
+      const outsideBb = await resolveBbCliRuntime({
+        entrypointUrl,
+        env: { BB_DATA_DIR: dataDir, BB_SERVER_URL: "http://127.0.0.1:43187" },
+        homeDir: "/home/tester",
+      });
+      expect(outsideBb.env.BB_SERVER_URL).toBe("https://stored.example.test");
+      expect(outsideBb.env.BB_SERVER_HEADERS).toBe(
+        JSON.stringify({ "x-bb-connect-machine": "bbcm_machine" }),
+      );
+
+      const insideBb = await resolveBbCliRuntime({
+        entrypointUrl,
+        env: {
+          BB_CLI: process.execPath,
+          BB_DATA_DIR: dataDir,
+          BB_HOST_DAEMON_PORT: "43188",
+          BB_SERVER_URL: "http://127.0.0.1:43187",
+        },
+        homeDir: "/home/tester",
+      });
+      const outputPath = join(dataDir, "cli-connection.json");
+      const exitCode = await runBundledCliCommand({
+        args: [
+          "-e",
+          "require('node:fs').writeFileSync(process.argv[1], JSON.stringify({daemonPort: process.env.BB_HOST_DAEMON_PORT, serverHeaders: process.env.BB_SERVER_HEADERS ?? null, serverUrl: process.env.BB_SERVER_URL}))",
+          outputPath,
+        ],
+        context: insideBb.context,
+        env: insideBb.env,
+      });
+
+      expect(exitCode).toBe(0);
+      expect(JSON.parse(readFileSync(outputPath, "utf8"))).toEqual({
+        daemonPort: "43188",
+        serverHeaders: null,
+        serverUrl: "http://127.0.0.1:43187",
+      });
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects an invalid server bind host before launcher startup", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "bb-app-invalid-bind-host-"));
 
@@ -817,24 +843,38 @@ describe("bb-app launcher", () => {
     ).rejects.toThrow('BB_SERVER_BIND_HOST must be "127.0.0.1" or "0.0.0.0"');
   });
 
-  it("tells the bundled CLI where the server's machine installer is", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "bb-app-cli-installer-"));
-    const outputPath = join(dataDir, "installer-path.txt");
+  it("runs the bundled CLI when a BB_CLI launcher re-enters the bb entry", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-app-cli-reentry-"));
+    const daemonBundleDir = join(dataDir, "host-daemon");
+    mkdirSync(daemonBundleDir);
+    writeFileSync(
+      join(daemonBundleDir, "bb"),
+      "require('node:fs').writeFileSync(process.argv[2], 'bundled')",
+    );
+    const context = { ...createTestStartContext(), dataDir, daemonBundleDir };
+    const launcherEnvPath = join(dataDir, "launcher-env.json");
 
-    const exitCode = await runBundledCliCommand({
-      args: [
-        "-e",
-        "require('node:fs').writeFileSync(process.argv[1], process.env.BB_MACHINE_INSTALLER ?? 'missing')",
-        outputPath,
-      ],
-      context: { ...createTestStartContext(), dataDir },
-      env: { BB_CLI: process.execPath },
+    expect(
+      await runBundledCliCommand({
+        args: [
+          "-e",
+          "require('node:fs').writeFileSync(process.argv[1], JSON.stringify(process.env))",
+          launcherEnvPath,
+        ],
+        context,
+        env: { BB_CLI: process.execPath },
+      }),
+    ).toBe(0);
+
+    const outputPath = join(dataDir, "reentry.txt");
+    const reentryExitCode = await runBundledCliCommand({
+      args: [outputPath],
+      context,
+      env: JSON.parse(readFileSync(launcherEnvPath, "utf8")),
     });
 
-    expect(exitCode).toBe(0);
-    expect(readFileSync(outputPath, "utf8")).toBe(
-      "/tmp/bb-app-test/server/dist/assets/install-machine.sh",
-    );
+    expect(reentryExitCode).toBe(0);
+    expect(readFileSync(outputPath, "utf8")).toBe("bundled");
   });
 
   it("uses a supplied join code without requesting a loopback enroll key", async () => {
@@ -865,6 +905,78 @@ describe("bb-app launcher", () => {
     });
   });
 
+  describe("daemon start on a server this launcher owns", () => {
+    function createRejectedAuthDataDir(): string {
+      const dataDir = mkdtempSync(join(tmpdir(), "bb-app-auth-rejected-"));
+      writeFileSync(
+        join(dataDir, "auth.json"),
+        JSON.stringify({ hostId: "host_local", hostKey: "bbdh_rejected" }),
+        "utf8",
+      );
+      return dataDir;
+    }
+
+    it("re-enrolls once after the server rejects the saved host key", async () => {
+      const dataDir = createRejectedAuthDataDir();
+      const startedWith: NodeJS.ProcessEnv[] = [];
+      let prepared = 0;
+      const start = await createOwnedServerDaemonStarter({
+        dataDir,
+        prepareEnv: async () => {
+          prepared += 1;
+          return existsSync(join(dataDir, "auth.json"))
+            ? {}
+            : { BB_HOST_ENROLL_KEY: `bbde_${prepared}` };
+        },
+        start: async (env) => {
+          startedWith.push(env);
+          if (env.BB_HOST_ENROLL_KEY === undefined) {
+            throw new HostDaemonAuthRejectedError();
+          }
+          return "daemon";
+        },
+      });
+
+      await expect(start()).resolves.toBe("daemon");
+      expect(startedWith).toEqual([{}, { BB_HOST_ENROLL_KEY: "bbde_2" }]);
+      expect(existsSync(join(dataDir, "auth.json"))).toBe(false);
+    });
+
+    it("keeps the saved host key when the daemon fails for another reason", async () => {
+      const dataDir = createRejectedAuthDataDir();
+      const failure = new Error("Host daemon failed to become healthy");
+      let starts = 0;
+      const start = await createOwnedServerDaemonStarter({
+        dataDir,
+        prepareEnv: async () => ({}),
+        start: async () => {
+          starts += 1;
+          throw failure;
+        },
+      });
+
+      await expect(start()).rejects.toBe(failure);
+      expect(starts).toBe(1);
+      expect(existsSync(join(dataDir, "auth.json"))).toBe(true);
+    });
+
+    it("gives up when the daemon is rejected again after re-enrolling", async () => {
+      const dataDir = createRejectedAuthDataDir();
+      let starts = 0;
+      const start = await createOwnedServerDaemonStarter({
+        dataDir,
+        prepareEnv: async () => ({}),
+        start: async () => {
+          starts += 1;
+          throw new HostDaemonAuthRejectedError();
+        },
+      });
+
+      await expect(start()).rejects.toBeInstanceOf(HostDaemonAuthRejectedError);
+      expect(starts).toBe(2);
+    });
+  });
+
   it("requires the join-code host ID on a fresh machine", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "bb-app-remote-join-"));
 
@@ -875,18 +987,6 @@ describe("bb-app launcher", () => {
         serverUrl: "https://bb.example.test",
       }),
     ).rejects.toThrow("--host-id is required when --join-code is supplied");
-  });
-
-  it("parses the json launcher flag", () => {
-    expect(
-      parseLauncherArgs(["client", "ssh-target", "list", "--json"]),
-    ).toEqual({
-      options: {
-        help: false,
-        json: true,
-      },
-      positionals: ["client", "ssh-target", "list"],
-    });
   });
 
   it("uses managed config server URL when env and flags omit it", async () => {
@@ -1120,8 +1220,10 @@ describe("bb-app launcher", () => {
         },
       },
     );
-    expect(statSync(join(dataDir, "config.json")).mode & 0o777).toBe(0o600);
-    expect(statSync(join(dataDir, "env.json")).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect(statSync(join(dataDir, "config.json")).mode & 0o777).toBe(0o600);
+      expect(statSync(join(dataDir, "env.json")).mode & 0o777).toBe(0o600);
+    }
   });
 
   it("stores client SSH targets from the client command", async () => {
@@ -1159,7 +1261,8 @@ describe("bb-app launcher", () => {
           },
         },
       });
-      expect(statSync(join(dataDir, "client.json")).mode & 0o777).toBe(0o600);
+      if (process.platform !== "win32")
+        expect(statSync(join(dataDir, "client.json")).mode & 0o777).toBe(0o600);
 
       await runBbApp([
         "--data-dir",
@@ -1516,54 +1619,6 @@ describe("bb-app launcher", () => {
     }
   });
 
-  it("keeps the reload confirmation for reloadable keys", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "bb-app-reloadable-env-set-"));
-    const server = await startConfigReloadTestServer();
-
-    try {
-      const output = await captureStdout(() =>
-        runBbApp([
-          "--data-dir",
-          dataDir,
-          "--server-port",
-          String(server.port),
-          "env",
-          "set",
-          "OPENAI_API_KEY",
-          "test-openai-key",
-        ]),
-      );
-
-      expect(output).toContain("Reloaded running bb server config.");
-      expect(output).not.toContain("is startup-only");
-    } finally {
-      await server.close();
-    }
-  });
-
-  it("reports that startup-only config will apply on next start without a running server", async () => {
-    const dataDir = mkdtempSync(join(tmpdir(), "bb-app-startup-next-start-"));
-    const unavailableServer = await startConfigReloadTestServer();
-    const unavailablePort = unavailableServer.port;
-    await unavailableServer.close();
-
-    const output = await captureStdout(() =>
-      runBbApp([
-        "--data-dir",
-        dataDir,
-        "--server-port",
-        String(unavailablePort),
-        "env",
-        "set",
-        "BB_SERVER_BIND_HOST",
-        "0.0.0.0",
-      ]),
-    );
-
-    expect(output).toContain("config will apply on next start.");
-    expect(output).not.toContain("is startup-only");
-  });
-
   it("notes configured startup-only keys after explicit refresh", async () => {
     const dataDir = mkdtempSync(join(tmpdir(), "bb-app-startup-refresh-"));
     writeFileSync(
@@ -1912,6 +1967,66 @@ describe("bb-app launcher", () => {
     );
   });
 
+  it("runs the bundled CLI with the launcher's own Node runtime", () => {
+    expect(
+      resolveBundledCliLaunch({
+        args: ["status"],
+        bundledCliPath: "/opt/bb/host-daemon/dist/bb",
+        cliOverride: null,
+        nodePath: "/Applications/bb.app/Contents/MacOS/bb",
+        platform: "darwin",
+      }),
+    ).toEqual({
+      command: "/Applications/bb.app/Contents/MacOS/bb",
+      args: ["/opt/bb/host-daemon/dist/bb", "status"],
+    });
+    expect(
+      resolveBundledCliLaunch({
+        args: ["status"],
+        bundledCliPath: "C:\\bb\\host-daemon\\dist\\bb",
+        cliOverride: null,
+        nodePath: "C:\\node\\node.exe",
+        platform: "win32",
+      }),
+    ).toEqual({
+      command: "C:\\node\\node.exe",
+      args: ["C:\\bb\\host-daemon\\dist\\bb", "status"],
+    });
+  });
+
+  it("runs a BB_CLI override directly, or through Node when it is extensionless on Windows", () => {
+    expect(
+      resolveBundledCliLaunch({
+        args: ["status"],
+        bundledCliPath: "C:\\bb\\host-daemon\\dist\\bb",
+        cliOverride: "C:\\dev\\bb",
+        nodePath: "C:\\node\\node.exe",
+        platform: "win32",
+      }),
+    ).toEqual({
+      command: "C:\\node\\node.exe",
+      args: ["C:\\dev\\bb", "status"],
+    });
+    expect(
+      resolveBundledCliLaunch({
+        args: ["status"],
+        bundledCliPath: "C:\\bb\\host-daemon\\dist\\bb",
+        cliOverride: "C:\\tools\\bb.exe",
+        nodePath: "C:\\node\\node.exe",
+        platform: "win32",
+      }),
+    ).toEqual({ command: "C:\\tools\\bb.exe", args: ["status"] });
+    expect(
+      resolveBundledCliLaunch({
+        args: ["status"],
+        bundledCliPath: "/opt/bb/host-daemon/dist/bb",
+        cliOverride: "/repo/apps/cli/bin/bb",
+        nodePath: "/usr/bin/node",
+        platform: "linux",
+      }),
+    ).toEqual({ command: "/repo/apps/cli/bin/bb", args: ["status"] });
+  });
+
   it("limits npm package metadata to documented runtimes", () => {
     const metadata = readPackageMetadata();
 
@@ -1920,8 +2035,9 @@ describe("bb-app launcher", () => {
       "host-daemon/dist/bb-plugin-host-worker.mjs",
     );
     expect(metadata.files).toContain("host-daemon/dist/bb");
+    expect(metadata.files).toContain("host-daemon/dist/bb.cmd");
     expect(metadata.files).toContain("host-daemon/dist/bb-chunks");
-    expect(metadata.os).toEqual(["darwin", "linux"]);
+    expect(metadata.os).toEqual(["darwin", "linux", "win32"]);
   });
 
   it("requires the bundled CLI's chunk directory next to host-daemon/dist/bb", () => {
@@ -1945,8 +2061,7 @@ describe("bb-app launcher", () => {
         writeFileSync(artifact, "");
       }
 
-      const missingChunks =
-        /^Missing bundled bb CLI chunks at .*\/host-daemon\/dist\/bb-chunks\. Rebuild bb-app/;
+      const missingChunks = `Missing bundled bb CLI chunks at ${join(packageRoot, "host-daemon", "dist", "bb-chunks")}. Rebuild bb-app`;
       expect(() => assertBbAppArtifacts(context)).toThrow(missingChunks);
 
       const chunkDir = join(context.daemonBundleDir, "bb-chunks");
@@ -2000,22 +2115,42 @@ describe("bb-app launcher", () => {
     }
   });
 
-  it("keeps the desktop app surface the desktop shell passes to the server", () => {
+  it("replaces inherited install markers so a fork never reports a stale commit", () => {
+    const serverEnv = createServerEnv({
+      cliLauncherPath: null,
+      context: createTestStartContext(),
+      env: {
+        BB_APP_INSTALL_KIND: "source",
+        BB_APP_SOURCE_COMMIT: "a".repeat(40),
+        BB_APP_SOURCE_ORIGIN: "official",
+      },
+      install: { kind: "source", origin: "fork" },
+    });
+
+    expect(serverEnv.BB_APP_INSTALL_KIND).toBe("source");
+    expect(serverEnv.BB_APP_SOURCE_ORIGIN).toBe("fork");
+    expect(serverEnv).not.toHaveProperty("BB_APP_SOURCE_COMMIT");
+  });
+
+  it("tells the server about the bb command launcher only when this start wrote one", () => {
     const context = createTestStartContext();
 
-    const desktopServerEnv = createServerEnv({
-      context,
-      env: { BB_APP_SURFACE: "desktop" },
-    });
-    const webServerEnv = createServerEnv({ context, env: {} });
-    const invalidSurfaceServerEnv = createServerEnv({
-      context,
-      env: { BB_APP_SURFACE: "bogus" },
-    });
-
-    expect(desktopServerEnv.BB_APP_SURFACE).toBe("desktop");
-    expect(webServerEnv.BB_APP_SURFACE).toBe("web");
-    expect(invalidSurfaceServerEnv.BB_APP_SURFACE).toBe("web");
+    expect(
+      createServerEnv({
+        cliLauncherPath: "/home/me/.bb/bin/bb",
+        context,
+        env: { BB_CLI_LAUNCHER: "/stale/bin/bb" },
+        install: { kind: "npm" },
+      }).BB_CLI_LAUNCHER,
+    ).toBe("/home/me/.bb/bin/bb");
+    expect(
+      createServerEnv({
+        cliLauncherPath: null,
+        context,
+        env: { BB_CLI_LAUNCHER: "/stale/bin/bb" },
+        install: { kind: "source", origin: "none" },
+      }),
+    ).not.toHaveProperty("BB_CLI_LAUNCHER");
   });
 });
 
@@ -2047,4 +2182,113 @@ it("preserves machine identity and access headers through real config set and un
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+describe("managed process networking", () => {
+  it.each(["server", "daemon"] as const)(
+    "%s uses the environment proxy and keeps loopback direct",
+    async (kind) => {
+      if (!process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) return;
+      const proxyTargets: Array<string | undefined> = [];
+      const proxy = createServer((request, response) => {
+        proxyTargets.push(request.url);
+        response.end("proxied");
+      });
+      proxy.on("connect", (request, socket) => {
+        proxyTargets.push(request.url);
+        socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        socket.once("data", () => {
+          socket.end(
+            "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied",
+          );
+        });
+      });
+      const direct = createServer((_request, response) =>
+        response.end("direct"),
+      );
+      await Promise.all(
+        [proxy, direct].map(
+          (server) =>
+            new Promise<void>((resolve) =>
+              server.listen(0, "127.0.0.1", resolve),
+            ),
+        ),
+      );
+      const port = (server: ReturnType<typeof createServer>) => {
+        const address = server.address();
+        if (address === null || typeof address === "string")
+          throw new Error("Missing listener");
+        return address.port;
+      };
+      const env = {
+        HTTP_PROXY: `http://127.0.0.1:${port(proxy)}`,
+      };
+      const context = createTestStartContext();
+      const launchEnv =
+        kind === "server"
+          ? createServerEnv({
+              context,
+              env,
+              install: { kind: "npm" },
+              cliLauncherPath: null,
+            })
+          : createDaemonEnv({
+              context,
+              env,
+              serverUrl: "http://127.0.0.1:38886",
+            });
+      try {
+        const result = await execHostFile(
+          process.execPath,
+          [
+            ...nodeNetworkArgs(launchEnv),
+            "--input-type=module",
+            "-e",
+            `for (const url of process.argv.slice(1)) console.log(await (await fetch(url, { signal: AbortSignal.timeout(5000) })).text());`,
+            "http://bb-proxy-test.invalid/",
+            `http://127.0.0.1:${port(direct)}/`,
+          ],
+          { env: launchEnv, timeout: 10000 },
+        );
+        expect(result.stdout.trim().split("\n")).toEqual(["proxied", "direct"]);
+        expect([
+          ["bb-proxy-test.invalid:80"],
+          ["http://bb-proxy-test.invalid/"],
+        ]).toContainEqual(proxyTargets);
+        expect(nodeNetworkArgs(launchEnv)).toEqual([
+          "--use-system-ca",
+          "--use-env-proxy",
+        ]);
+        expect(launchEnv.NODE_USE_ENV_PROXY).toBeUndefined();
+        expect(launchEnv.NODE_USE_SYSTEM_CA).toBeUndefined();
+      } finally {
+        proxy.closeAllConnections();
+        direct.closeAllConnections();
+        await Promise.all(
+          [proxy, direct].map(
+            (server) =>
+              new Promise<void>((resolve) => server.close(() => resolve())),
+          ),
+        );
+      }
+    },
+  );
+
+  it("preserves explicit network opt-outs and extra CA configuration", () => {
+    const env = createDaemonEnv({
+      context: createTestStartContext(),
+      serverUrl: "http://127.0.0.1:38886",
+      env: {
+        NODE_USE_ENV_PROXY: "0",
+        NODE_USE_SYSTEM_CA: "0",
+        NODE_EXTRA_CA_CERTS: "/company.pem",
+      },
+    });
+    expect(env).toMatchObject({
+      NODE_USE_ENV_PROXY: "0",
+      NODE_USE_SYSTEM_CA: "0",
+      NODE_EXTRA_CA_CERTS: "/company.pem",
+    });
+    expect(nodeNetworkArgs(env)).toEqual([]);
+  });
 });

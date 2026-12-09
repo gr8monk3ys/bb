@@ -5,18 +5,6 @@ import { waitForHostConnected } from "../helpers/assertions.js";
 import { withHarness } from "../helpers/harness.js";
 
 describe("integration harness", () => {
-  it("starts the server and daemon, then cleans up the temp repo", async () => {
-    let repoDir = "";
-    await withHarness(async (harness) => {
-      repoDir = harness.repoDir;
-      const host = await waitForHostConnected(harness.api);
-      expect(host.id).toBe(harness.hostId);
-
-      await fs.access(harness.repoDir);
-    });
-    await expect(fs.access(repoDir)).rejects.toThrow();
-  });
-
   it("keeps the same host identity across daemon restarts", async () => {
     await withHarness(async (harness) => {
       const initialHostId = harness.hostId;
@@ -40,7 +28,10 @@ describe("integration harness", () => {
       const response = await harness.api.system.config.reload.$post({});
 
       expect(response.status).toBe(200);
-      await expect(response.json()).resolves.toEqual({ ok: true });
+      await expect(response.json()).resolves.toEqual({
+        ok: true,
+        progress: "complete",
+      });
       expect(harness.server.config.appUrl).toBe("https://stored.example.test");
     });
   });

@@ -70,6 +70,7 @@ function isDelegationSourceMessage(
 
 function toolCallAsDelegationMessage(
   message: EventProjectionToolCallMessage,
+  delegates: boolean,
 ): EventProjectionDelegationMessage {
   const {
     kind: _kind,
@@ -87,6 +88,7 @@ function toolCallAsDelegationMessage(
     ...shared,
     id: messageId(message.threadId, "delegation", message.callId),
     kind: "delegation",
+    ...(delegates || toolArgs === null ? {} : { toolArgs }),
     ...(subagentType ? { subagentType } : {}),
     ...(description ? { description } : {}),
     ...(model ? { model } : {}),
@@ -281,15 +283,18 @@ class SemanticProjectionBuilder {
         .filter((id): id is string => id !== undefined),
     );
     for (const context of contexts) {
-      if (
-        context.message.kind === "tool-call" &&
-        (referencedParentCallIds.has(context.message.callId) ||
-          isLegacyDelegationToolCall({
-            tool: context.message.toolName,
-            presentation: context.message.presentation,
-          }))
-      ) {
-        context.message = toolCallAsDelegationMessage(context.message);
+      if (context.message.kind !== "tool-call") {
+        continue;
+      }
+      const delegates = isLegacyDelegationToolCall({
+        tool: context.message.toolName,
+        presentation: context.message.presentation,
+      });
+      if (delegates || referencedParentCallIds.has(context.message.callId)) {
+        context.message = toolCallAsDelegationMessage(
+          context.message,
+          delegates,
+        );
       }
     }
     const delegationCallIds = new Set(
@@ -299,6 +304,7 @@ class SemanticProjectionBuilder {
         .map((message) => message.callId),
     );
 
+    const childIndexesByParentCallId = new Map<string, Map<string, number>>();
     for (const context of contexts) {
       const parentToolCallId = context.message.parentToolCallId;
       if (!parentToolCallId || !delegationCallIds.has(parentToolCallId)) {
@@ -306,7 +312,17 @@ class SemanticProjectionBuilder {
       }
 
       const children = this.childrenByParentCallId.get(parentToolCallId) ?? [];
-      children.push(context);
+      const childIndexes =
+        childIndexesByParentCallId.get(parentToolCallId) ??
+        new Map<string, number>();
+      const repeatedIndex = childIndexes.get(context.message.id);
+      if (repeatedIndex === undefined) {
+        childIndexes.set(context.message.id, children.length);
+        children.push(context);
+      } else {
+        children[repeatedIndex] = context;
+      }
+      childIndexesByParentCallId.set(parentToolCallId, childIndexes);
       this.childrenByParentCallId.set(parentToolCallId, children);
       this.attachedMessageIds.add(context.message.id);
     }

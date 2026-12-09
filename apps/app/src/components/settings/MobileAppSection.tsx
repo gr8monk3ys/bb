@@ -1,20 +1,16 @@
 import { PluginMobileSettingsSections } from "@/components/plugin/PluginSettingsSections";
-import { MobilePlatformIcon } from "./MobilePlatformIcon";
-import { MachineAccessSettings } from "./MachineAccessSettings";
+import { MobilePlatformIcon } from "@bb/shared-ui/mobile-platform-icon";
+import { MobileServerAccess } from "./MachineAccessSettings";
 import { mobileAppDownloads } from "@bb/domain";
 import { buttonVariants } from "@bb/shared-ui/button";
-import { useQuery } from "@tanstack/react-query";
-import { SettingsSection } from "@/components/ui/settings-section";
-import { sdk } from "@/lib/sdk";
+import { SettingsSection } from "@bb/shared-ui/settings-section";
+import { useMobileAppReleases } from "@/hooks/queries/system-queries";
+import { getNativeShell } from "@/lib/native-shell";
 
 export function MobileAppSection() {
-  const releases = useQuery({
-    queryKey: ["system", "mobile-app-releases"],
-    queryFn: () => sdk.system.mobileAppReleases(),
-    staleTime: 5 * 60_000,
-    retry: false,
-  });
+  const releases = useMobileAppReleases();
   const android = releases.data?.android;
+  const handshake = getNativeShell()?.handshake;
   return (
     <section aria-label="Mobile app downloads" className="space-y-5">
       <div>
@@ -23,9 +19,6 @@ export function MobileAppSection() {
           Use bb from your phone
         </p>
       </div>
-      <MachineAccessSettings title="Accessing bb from your phone">
-        {(pluginId) => <PluginMobileSettingsSections pluginId={pluginId} />}
-      </MachineAccessSettings>
       <div className="space-y-5">
         <SettingsSection
           title={
@@ -73,7 +66,8 @@ export function MobileAppSection() {
             installation from your browser if prompted.
           </p>
           <p className="text-sm text-subtle-foreground">
-            Google Play access is under review. For now, return here for updates.
+            Google Play access is under review. For now, return here for
+            updates.
           </p>
           {android ? (
             <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
@@ -111,6 +105,13 @@ export function MobileAppSection() {
           </a>
         </SettingsSection>
       </div>
+      {!handshake && (
+        <MobileServerAccess
+          renderPluginSettings={(pluginId) => (
+            <PluginMobileSettingsSections pluginId={pluginId} />
+          )}
+        />
+      )}
     </section>
   );
 }

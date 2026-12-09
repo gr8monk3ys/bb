@@ -936,7 +936,13 @@ describe("claude synthetic no-response handling", () => {
       context,
     );
 
-    expect(events).toEqual([]);
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: "turn/mainRun/updated",
+        scope: turnScope(TURN_1),
+        state: "idle",
+      }),
+    ]);
     harness.translate(loadFixture("task-notification-subagent.json"), context);
     const finalEvents = harness.translate(
       {
@@ -1415,6 +1421,8 @@ describe("claude unhandled and ignored events", () => {
       "hook_progress",
       "hook_response",
       "commands_changed",
+      "session_title_changed",
+      "dev_intent",
     ] as const) {
       const events = harness.translate({
         jsonrpc: "2.0",

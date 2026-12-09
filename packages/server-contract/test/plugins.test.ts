@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  installedPluginSchema,
   pluginCatalogInstallRequestSchema,
   pluginCatalogSearchResponseSchema,
   pluginCatalogSearchResultSchema,
@@ -139,18 +138,10 @@ describe("plugin contracts", () => {
           pluginIds: ["notes", "tasks"],
         },
       ],
+      categories: [],
     });
     expect(
       pluginCatalogSearchResponseSchema.safeParse({ results: [] }).success,
-    ).toBe(false);
-  });
-
-  it("requires server-filled installed plugin discovery arrays", () => {
-    expect(
-      installedPluginSchema.shape.screenshots.safeParse(undefined).success,
-    ).toBe(false);
-    expect(
-      installedPluginSchema.shape.collections.safeParse(undefined).success,
     ).toBe(false);
   });
 });

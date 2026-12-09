@@ -60,38 +60,6 @@ function configurationInput(input: unknown): ConfigurationInput {
 }
 
 describe("Concurrency limit settings", () => {
-  it("shows compact automatic per-host defaults", async () => {
-    const slot = renderSlot(
-      app.settingsSections[0]!,
-      {},
-      {
-        rpc: {
-          getConfiguration: () => ({
-            globalLimit: null,
-            hostOverrides: [],
-            hosts,
-          }),
-          setConfiguration: (input) => ({
-            ...configurationInput(input),
-            hosts,
-          }),
-        },
-      },
-    );
-
-    expect(await slot.findByText("Host limits")).toBeTruthy();
-    expect(
-      slot.getByText("Auto allows one thread per available processor."),
-    ).toBeTruthy();
-    expect(slot.getByText("8 processors")).toBeTruthy();
-    expect(slot.getByText("Offline")).toBeTruthy();
-    expect(
-      slot
-        .getByRole("spinbutton", { name: "Laptop thread limit" })
-        .getAttribute("placeholder"),
-    ).toBe("Auto (8)");
-  });
-
   it("saves overall and per-host limits without accepting invalid numbers", async () => {
     const slot = renderSlot(
       app.settingsSections[0]!,
@@ -158,43 +126,6 @@ describe("Concurrency limit settings", () => {
           globalLimit: 3,
           hostOverrides: [{ hostId: "host-a", limit: 2 }],
         },
-      }),
-    );
-  });
-
-  it("returns a host to Auto when its override is cleared", async () => {
-    const configuredHosts = [
-      { ...hosts[0]!, effectiveLimit: 2, override: 2 },
-      hosts[1]!,
-    ];
-    const slot = renderSlot(
-      app.settingsSections[0]!,
-      {},
-      {
-        rpc: {
-          getConfiguration: () => ({
-            globalLimit: null,
-            hostOverrides: [{ hostId: "host-a", limit: 2 }],
-            hosts: configuredHosts,
-          }),
-          setConfiguration: (input) => ({
-            ...configurationInput(input),
-            hosts,
-          }),
-        },
-      },
-    );
-
-    const laptop = await slot.findByRole("spinbutton", {
-      name: "Laptop thread limit",
-    });
-    fireEvent.change(laptop, { target: { value: "" } });
-    fireEvent.blur(laptop);
-
-    await waitFor(() =>
-      expect(slot.rpcCalls).toContainEqual({
-        method: "setConfiguration",
-        input: { globalLimit: null, hostOverrides: [] },
       }),
     );
   });

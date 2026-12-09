@@ -1,6 +1,13 @@
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
-import { projects, environmentVariables, upsertHost, updateHost } from "@bb/db";
+import {
+  environmentVariables,
+  getAppSettings,
+  projects,
+  setAppSettings,
+  updateHost,
+  upsertHost,
+} from "@bb/db";
 import { createBbSdk } from "@bb/sdk/core";
 import { createHttpTransport } from "@bb/sdk/node";
 import { describe, expect, it, vi } from "vitest";
@@ -19,10 +26,15 @@ describe("machine environment settings", () => {
           value: "builtin-token",
           source: { core: "machine-git" },
           reason: "Git",
+          recordValue: false,
         },
       ]);
     try {
       await withTestHarness(async (harness) => {
+        setAppSettings(harness.db, {
+          ...getAppSettings(harness.db),
+          machineGitCredentialsEnabled: true,
+        });
         const sdk = createBbSdk({
           transport: createHttpTransport({
             baseUrl: "http://localhost",
@@ -65,10 +77,15 @@ describe("machine environment settings", () => {
           "GH_TOKEN",
         );
         await expect(stat(path)).rejects.toMatchObject({ code: "ENOENT" });
-        expect(
-          (await stat(join(harness.config.dataDir, "machine-environment-key")))
-            .mode & 0o777,
-        ).toBe(0o600);
+        if (process.platform !== "win32") {
+          expect(
+            (
+              await stat(
+                join(harness.config.dataDir, "machine-environment-key"),
+              )
+            ).mode & 0o777,
+          ).toBe(0o600);
+        }
         expect(
           JSON.stringify(harness.db.select().from(environmentVariables).all()),
         ).not.toContain("test-region");
@@ -206,6 +223,7 @@ it("isolates projects on a shared machine and restores global values after remov
     expect(await resolve("project-a")).toMatchObject({
       value: "region-a",
       source: { core: "project-environment" },
+      recordValue: false,
     });
     expect(await resolve("project-b")).toMatchObject({ value: "" });
     expect(await resolve(null)).toMatchObject({ value: "global-region" });
@@ -216,6 +234,7 @@ it("isolates projects on a shared machine and restores global values after remov
     expect(await resolve("project-a")).toMatchObject({
       value: "global-region",
       source: { core: "machine-environment" },
+      recordValue: false,
     });
     expect(await resolve("project-b")).toMatchObject({ value: "" });
     await expect(
@@ -244,6 +263,7 @@ it("isolates projects on a shared machine and restores global values after remov
         name: "REGION",
         value: "",
         source: { core: "project-environment" },
+        recordValue: false,
       }),
     );
   });

@@ -13,10 +13,13 @@ import {
   openSession,
   threads,
   upsertHost,
+  threadRunStates,
+  getOwnerUserId,
 } from "@bb/db";
 import {
   HOST_DAEMON_PROTOCOL_VERSION,
   HOST_ID_FILE_NAME,
+  type HostPlatform,
 } from "@bb/host-daemon-contract";
 import {
   encodeClientTurnRequestIdNumber,
@@ -37,6 +40,7 @@ import type {
   ThreadEventType,
   ThreadOriginKind,
   ThreadStatus,
+  ThreadParentNotifications,
   ThreadVisibility,
 } from "@bb/domain";
 import type { AppDeps } from "../../src/types.js";
@@ -95,10 +99,10 @@ export function seedHost(
 
 export function seedHostSession(
   deps: Pick<AppDeps, "db" | "hub">,
-  args: { id?: string; name?: string } = {},
+  args: { id?: string; name?: string; platform?: HostPlatform } = {},
 ) {
   const host = seedHost(deps, args);
-  const session = seedSession(deps, host.id);
+  const session = seedSession(deps, host.id, { platform: args.platform });
   return { host, session };
 }
 
@@ -112,7 +116,7 @@ export function seedPrimaryHost(
 export function seedSession(
   deps: Pick<AppDeps, "db" | "hub">,
   hostId: string,
-  options: { instanceId?: string } = {},
+  options: { instanceId?: string; platform?: HostPlatform } = {},
 ) {
   const session = openSession(deps.db, {
     hostId,
@@ -123,7 +127,10 @@ export function seedSession(
     heartbeatIntervalMs: 5_000,
     leaseTimeoutMs: 30_000,
   });
-  deps.hub.recordDaemonSessionPlatform(session.id, "darwin");
+  deps.hub.recordDaemonSessionPlatform(
+    session.id,
+    options.platform ?? "darwin",
+  );
   registerTestHostRpcCapture(deps, { hostId, sessionId: session.id });
   return session;
 }
@@ -208,9 +215,11 @@ export function seedThread(
     originPluginId?: string | null;
     titleFallback?: string | null;
     visibility?: ThreadVisibility;
+    parentNotifications?: ThreadParentNotifications;
   },
 ) {
   return createThread(deps.db, deps.hub, {
+    createdByUserId: getOwnerUserId(deps.db),
     projectId: args.projectId,
     environmentId: args.environmentId ?? null,
     providerId: args.providerId ?? "codex",
@@ -223,6 +232,7 @@ export function seedThread(
     originKind: args.originKind ?? null,
     originPluginId: args.originPluginId ?? null,
     visibility: args.visibility ?? "visible",
+    parentNotifications: args.parentNotifications ?? "auto",
   });
 }
 
@@ -264,13 +274,14 @@ export function seedQueuedMessage(
     reasoningLevel?: string;
     permissionMode?: PermissionMode;
     senderThreadId?: string | null;
+    senderUserId?: string | null;
     serviceTier?: string;
-    /** Defaults to a row with no wait: an ordinary queued message. */
     waitingOn?: QueuedMessageWaitingOn | null;
     sendAt?: number | null;
   },
 ) {
   return createQueuedThreadMessage(deps.db, deps.hub, {
+    senderUserId: args.senderUserId ?? null,
     threadId: args.threadId,
     content: args.content,
     model: args.model ?? "gpt-5",
@@ -352,6 +363,23 @@ export function seedThreadIdentity(
     scope: threadScope(),
     data: {},
   });
+}
+
+export function seedThreadStop(
+  deps: Pick<AppDeps, "db">,
+  args: { acked: boolean; threadId: string },
+): void {
+  const now = Date.now();
+  deps.db
+    .insert(threadRunStates)
+    .values({
+      threadId: args.threadId,
+      stopReason: "manual-stop",
+      stopRequestedAt: now,
+      stopAckedAt: args.acked ? now : null,
+      updatedAt: now,
+    })
+    .run();
 }
 
 export function seedThreadRuntimeState(

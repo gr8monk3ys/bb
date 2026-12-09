@@ -1,9 +1,10 @@
 import { isValidElement, type ReactElement, type ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import { attachSonnerToast } from "@/components/ui/app-toast-runtime";
 import { HttpError } from "./api";
 import {
   getMutationErrorMessage,
-  getMutationErrorMeta,
   shouldShowMutationErrorToast,
   showMutationErrorToast,
 } from "./mutation-errors";
@@ -72,6 +73,10 @@ function readLatestToastProps(): CapturedToastProps {
   return element.props;
 }
 
+beforeAll(() => {
+  attachSonnerToast(toast);
+});
+
 afterEach(() => {
   mutationToastState.invocations.splice(0);
   mutationToastState.custom.mockClear();
@@ -79,31 +84,6 @@ afterEach(() => {
 });
 
 describe("getMutationErrorMeta", () => {
-  it("reads supported fields from mutation meta", () => {
-    expect(
-      getMutationErrorMeta({
-        errorMessage: " Failed to update thread. ",
-        lifecycleOperation: "send_message",
-        showErrorToast: false,
-      }),
-    ).toEqual({
-      errorMessage: "Failed to update thread.",
-      lifecycleOperation: "send_message",
-      showErrorToast: false,
-    });
-  });
-
-  it("ignores unsupported meta shapes", () => {
-    expect(
-      getMutationErrorMeta({
-        errorMessage: 123,
-        lifecycleOperation: "nope",
-        showErrorToast: "nope",
-      }),
-    ).toEqual({});
-    expect(getMutationErrorMeta(undefined)).toEqual({});
-  });
-
   it("uses lifecycle error descriptions before raw server messages", () => {
     const lifecycleError = new HttpError({
       body: {
@@ -234,17 +214,5 @@ describe("showMutationErrorToast", () => {
       title: "Failed to send message",
       description: "The thread is still starting.",
     });
-  });
-
-  it("strips trailing periods from fallback toast titles", () => {
-    showMutationErrorToast({
-      error: {},
-      fallbackMessage: "Failed to update thread.",
-    });
-
-    const props = readLatestToastProps();
-    expect(props.tone).toBe("error");
-    expect(props.title).toBe("Failed to update thread");
-    expect(props.description).toBeUndefined();
   });
 });

@@ -1,12 +1,33 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render as renderWithoutHost,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearLocalAttachmentPreviews,
   registerLocalAttachmentPreview,
 } from "@/lib/attachment-local-previews";
-import { AttachmentPreview } from "./AttachmentPreview";
+import { loadAttachmentPreview } from "@/test/fixtures/composer-plugin-modules";
+import { ComposerRendererTestHost } from "@/test/fixtures/composer-renderer";
+
+vi.mock("@/hooks/usePromptMentions", async () =>
+  (await import("@/test/fixtures/composer-search")).fakePromptMentionsModule(),
+);
+vi.mock("@/hooks/useCommandSuggestions", async () =>
+  (
+    await import("@/test/fixtures/composer-search")
+  ).fakeCommandSuggestionsModule(),
+);
+
+const AttachmentPreview = await loadAttachmentPreview();
+
+const render = (
+  ui: Parameters<typeof renderWithoutHost>[0],
+  options?: Parameters<typeof renderWithoutHost>[1],
+) => renderWithoutHost(ui, { wrapper: ComposerRendererTestHost, ...options });
 
 describe("AttachmentPreview", () => {
   const revoked: string[] = [];
@@ -42,10 +63,15 @@ describe("AttachmentPreview", () => {
       onExpandedImageIndexChange: vi.fn(),
     };
     const { getByRole, queryByRole, rerender } = render(
-      <AttachmentPreview {...props} pendingUploads={[{ id: "upload-1", file }]} />,
+      <AttachmentPreview
+        {...props}
+        pendingUploads={[{ id: "upload-1", file }]}
+      />,
     );
     const status = getByRole("status", { name: "Uploading pending.png" });
-    expect(status.querySelector("img")?.getAttribute("src")).toBe("blob:local-1");
+    expect(status.querySelector("img")?.getAttribute("src")).toBe(
+      "blob:local-1",
+    );
     expect(status.textContent).toContain("Uploading");
     expect(queryByRole("button", { name: "Remove pending.png" })).toBeNull();
 
@@ -57,28 +83,55 @@ describe("AttachmentPreview", () => {
   it("keeps upload feedback in the collapsed composer and releases previews on unmount", () => {
     const props = {
       attachments: [],
-      pendingUploads: [{ id: "upload-1", file: new File(["image"], "pending.png", { type: "image/png" }) }],
+      pendingUploads: [
+        {
+          id: "upload-1",
+          file: new File(["image"], "pending.png", { type: "image/png" }),
+        },
+      ],
       expandedImageIndex: null,
       onExpandedImageIndexChange: vi.fn(),
     };
-    const { getByRole, rerender, unmount } = render(<AttachmentPreview {...props} compact />);
+    const { getByRole, rerender, unmount } = render(
+      <AttachmentPreview {...props} compact />,
+    );
     const uploading = getByRole("status", { name: "1 uploading" });
     expect(uploading.textContent).toBe("1");
     expect(uploading.querySelector('[data-icon="Paperclip"]')).not.toBeNull();
-    const attachments = [{ type: "localImage" as const, path: "done.png", name: "done.png", sizeBytes: 5 }];
-    rerender(<AttachmentPreview {...props} attachments={attachments} compact />);
+    const attachments = [
+      {
+        type: "localImage" as const,
+        path: "done.png",
+        name: "done.png",
+        sizeBytes: 5,
+      },
+    ];
+    rerender(
+      <AttachmentPreview {...props} attachments={attachments} compact />,
+    );
     const mixed = getByRole("status", { name: "1 attachment, 1 uploading" });
     expect(mixed.textContent).toBe("2");
-    rerender(<AttachmentPreview {...props} attachments={attachments} pendingUploads={[]} compact />);
+    rerender(
+      <AttachmentPreview
+        {...props}
+        attachments={attachments}
+        pendingUploads={[]}
+        compact
+      />,
+    );
     const settled = getByRole("img", { name: "1 attachment" });
     expect(settled.querySelector('[data-icon="Loading"]')).toBeNull();
     rerender(<AttachmentPreview {...props} />);
-    expect(getByRole("status", { name: "Uploading pending.png" }).querySelector("img")).not.toBeNull();
+    expect(
+      getByRole("status", { name: "Uploading pending.png" }).querySelector(
+        "img",
+      ),
+    ).not.toBeNull();
     unmount();
     expect(revoked).toEqual(["blob:local-1"]);
   });
 
-  it("renders a just-picked image from its local object URL and revokes it on remove", () => {
+  it("renders a just-picked image from its local object URL", () => {
     registerLocalAttachmentPreview(
       "photo-1-abc.png",
       new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }),
@@ -102,6 +155,7 @@ describe("AttachmentPreview", () => {
           {
             type: "localImage",
             path: "restored-2-def.png",
+            sourceProjectId: "proj_source",
             name: "restored.png",
             mimeType: "image/png",
             sizeBytes: 3,
@@ -115,7 +169,7 @@ describe("AttachmentPreview", () => {
     const images = getAllByRole("img");
     expect(images.map((image) => image.getAttribute("src"))).toEqual([
       "blob:local-1",
-      "/api/v1/projects/proj_1/attachments/content?path=restored-2-def.png",
+      "/api/v1/projects/proj_source/attachments/content?path=restored-2-def.png",
     ]);
     expect(
       images.every((image) => image.getAttribute("decoding") === "async"),
@@ -123,7 +177,6 @@ describe("AttachmentPreview", () => {
 
     fireEvent.click(getByLabelText("Remove photo.png"));
     expect(onRemoveAttachment).toHaveBeenCalledWith("photo-1-abc.png");
-    expect(revoked).toEqual(["blob:local-1"]);
   });
 
   it("keeps composer focus when a touch on remove synthesizes mousedown", () => {
@@ -161,58 +214,5 @@ describe("AttachmentPreview", () => {
       ["screenshot.png"],
       ["diff.patch"],
     ]);
-  });
-
-  it("separates compact touch targets from attachment remove visuals", () => {
-    const { getByRole } = render(
-      <AttachmentPreview
-        attachments={[
-          {
-            type: "localImage",
-            path: "screenshot.png",
-            name: "screenshot.png",
-            mimeType: "image/png",
-            sizeBytes: 3,
-          },
-          {
-            type: "localFile",
-            path: "diff.patch",
-            name: "diff.patch",
-            mimeType: "text/plain",
-            sizeBytes: 3,
-          },
-        ]}
-        expandedImageIndex={null}
-        onExpandedImageIndexChange={() => {}}
-        onRemoveAttachment={() => {}}
-      />,
-    );
-
-    const imageRemoveButton = getByRole("button", {
-      name: "Remove screenshot.png",
-    });
-    expect(
-      imageRemoveButton.classList.contains("max-md:pointer-coarse:size-7"),
-    ).toBe(true);
-    expect(imageRemoveButton.classList.contains("bg-black/55")).toBe(false);
-    expect(
-      imageRemoveButton.firstElementChild?.classList.contains("size-4"),
-    ).toBe(true);
-    expect(
-      imageRemoveButton.firstElementChild?.classList.contains("bg-black/55"),
-    ).toBe(true);
-
-    const fileRemoveButton = getByRole("button", {
-      name: "Remove diff.patch",
-    });
-    expect(
-      fileRemoveButton.classList.contains("max-md:pointer-coarse:size-7"),
-    ).toBe(true);
-    expect(fileRemoveButton.parentElement?.classList.contains("size-4")).toBe(
-      true,
-    );
-    expect(
-      fileRemoveButton.firstElementChild?.classList.contains("size-4"),
-    ).toBe(true);
   });
 });

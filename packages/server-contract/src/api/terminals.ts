@@ -1,11 +1,22 @@
 import { z } from "zod";
 import {
+  GENERATED_ID_ALPHABET,
+  GENERATED_ID_SUFFIX_LENGTH,
   terminalColsSchema,
   terminalDataBase64Schema,
   terminalRowsSchema,
   terminalSessionCloseReasonSchema,
   terminalSessionStatusSchema,
 } from "@bb/domain";
+
+export const terminalSessionIdSchema = z
+  .string()
+  .regex(
+    new RegExp(
+      `^term_[${GENERATED_ID_ALPHABET}]{${GENERATED_ID_SUFFIX_LENGTH}}$`,
+      "u",
+    ),
+  );
 
 export const terminalSessionSchema = z.object({
   id: z.string().min(1),
@@ -65,6 +76,13 @@ export const terminalCreateTargetSchema = z.discriminatedUnion("kind", [
     .object({
       kind: z.literal("thread"),
       threadId: z.string().min(1),
+      /**
+       * Which of the thread's environments the terminal opens in: the one it
+       * runs in or one of its work environments. Absent means the one it runs
+       * in, or, for a thread that runs in none, its only work environment; a
+       * thread with several is refused until one is named.
+       */
+      environmentId: z.string().min(1).optional(),
     })
     .strict(),
   z
@@ -86,6 +104,7 @@ export type TerminalCreateTarget = z.infer<typeof terminalCreateTargetSchema>;
 export const createTerminalRequestSchema = z
   .object({
     cols: terminalColsSchema,
+    id: terminalSessionIdSchema.optional(),
     rows: terminalRowsSchema,
     start: z
       .discriminatedUnion("mode", [
@@ -98,6 +117,12 @@ export const createTerminalRequestSchema = z
           .object({
             mode: z.literal("command"),
             command: z.string().trim().min(1).max(10_000),
+          })
+          .strict(),
+        z
+          .object({
+            mode: z.literal("argv"),
+            argv: z.array(z.string().max(10_000)).min(1).max(256),
           })
           .strict(),
       ])
@@ -168,6 +193,10 @@ export type TerminalOutputQuery = z.infer<typeof terminalOutputQuerySchema>;
 export const terminalWebSocketQuerySchema = z
   .object({
     sinceSeq: z.coerce.number().int().nonnegative().default(0),
+    outputAcks: z
+      .enum(["0", "1"])
+      .default("0")
+      .transform((value) => value === "1"),
   })
   .strict();
 
@@ -202,6 +231,18 @@ export const terminalClientMessageSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("ping"),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("ack"),
+      nextSeq: z.number().int().nonnegative(),
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal("visibility"),
+      visible: z.boolean(),
     })
     .strict(),
 ]);

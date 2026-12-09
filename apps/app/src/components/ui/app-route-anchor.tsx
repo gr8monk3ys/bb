@@ -12,9 +12,15 @@ import {
   type ReactNode,
 } from "react";
 import { useNavigate, type NavigateOptions } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import { useStore } from "jotai";
 import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
-import { isRoutePath, resolveRouteHref } from "@/lib/route-paths";
+import {
+  getThreadRouteThreadId,
+  isRoutePath,
+  resolveRouteHref,
+} from "@/lib/route-paths";
+import { startThreadOpenReads } from "@/hooks/queries/thread-queries";
 import { getDesktopBrowserApi } from "@/lib/bb-desktop";
 import { openPaneContentInSplit } from "@/lib/split-layout/openPaneContentInSplit";
 import { paneContentForPathname } from "@/views/thread-detail/splitThreadNavigation";
@@ -29,7 +35,7 @@ interface RouteAnchorProps extends Omit<ComponentPropsWithoutRef<"a">, "href"> {
   href: string | undefined;
 }
 
-interface ShouldHandleRouteAnchorClickArgs {
+interface RouteAnchorClickActionArgs {
   event: ReactMouseEvent<HTMLAnchorElement>;
 }
 
@@ -47,6 +53,9 @@ interface RouteNavigation {
 }
 
 const RouteNavigationContext = createContext<RouteNavigation | null>(null);
+export const RouteNavigationCallbackContext = createContext<
+  (() => void) | null
+>(null);
 const PluginDetailRouteNavigationContext = createContext<
   ((pluginId: string) => boolean) | null
 >(null);
@@ -80,28 +89,32 @@ function currentOrigin(): string | null {
   return typeof window === "undefined" ? null : window.location.origin;
 }
 
-function shouldHandleRouteAnchorClick({
+type RouteAnchorClickAction = "navigate" | "split" | null;
+
+function routeAnchorClickAction({
   event,
-}: ShouldHandleRouteAnchorClickArgs): boolean {
+}: RouteAnchorClickActionArgs): RouteAnchorClickAction {
   if (
     event.defaultPrevented ||
     event.button !== 0 ||
     event.altKey ||
-    event.ctrlKey ||
-    event.metaKey ||
     event.shiftKey
   ) {
-    return false;
+    return null;
   }
 
   const target = event.currentTarget.getAttribute("target");
-  return target === null || target === "" || target === "_self";
+  if (target !== null && target !== "" && target !== "_self") {
+    return null;
+  }
+  return event.metaKey || event.ctrlKey ? "split" : "navigate";
 }
 
 export function RouteNavigationProvider({
   children,
 }: RouteNavigationProviderProps) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const store = useStore();
   const isCompact = useIsCompactViewport();
   const navigateRef = useRef(navigate);
@@ -109,13 +122,20 @@ export function RouteNavigationProvider({
     navigateRef.current = navigate;
   }, [navigate]);
   const [isNavigationPending, startNavigationTransition] = useTransition();
-  const navigateImmediately = useCallback<RouteNavigate>((path, options) => {
-    if (options === undefined) {
-      navigateRef.current(path);
-      return;
-    }
-    navigateRef.current(path, options);
-  }, []);
+  const navigateImmediately = useCallback<RouteNavigate>(
+    (path, options) => {
+      const threadId = isCompact
+        ? null
+        : getThreadRouteThreadId(path.split(/[?#]/)[0] ?? path);
+      if (threadId !== null) startThreadOpenReads(queryClient, threadId);
+      if (options === undefined) {
+        void navigateRef.current(path);
+        return;
+      }
+      void navigateRef.current(path, options);
+    },
+    [isCompact, queryClient],
+  );
   const navigateRoute = useCallback<RouteNavigate>(
     (path, options) => {
       startNavigationTransition(() => {
@@ -197,6 +217,7 @@ export function useRouteAnchorDelegate(): (
   event: ReactMouseEvent<HTMLElement>,
 ) => void {
   const navigation = useContext(RouteNavigationContext);
+  const onNavigate = useContext(RouteNavigationCallbackContext);
   const openPluginDetail = useContext(PluginDetailRouteNavigationContext);
   return useCallback(
     (event) => {
@@ -235,9 +256,10 @@ export function useRouteAnchorDelegate(): (
         return;
       }
       event.preventDefault();
+      onNavigate?.();
       navigation.navigate(route.path);
     },
-    [navigation, openPluginDetail],
+    [navigation, onNavigate, openPluginDetail],
   );
 }
 
@@ -249,6 +271,7 @@ export function RouteAnchor({
   ...anchorProps
 }: RouteAnchorProps) {
   const navigation = useContext(RouteNavigationContext);
+  const onNavigate = useContext(RouteNavigationCallbackContext);
   const route = useMemo(() => {
     const origin = currentOrigin();
     return origin === null || href === undefined
@@ -258,18 +281,21 @@ export function RouteAnchor({
   const handleClick = useCallback(
     (event: ReactMouseEvent<HTMLAnchorElement>): void => {
       onClick?.(event);
-      if (
-        route === null ||
-        navigation === null ||
-        !shouldHandleRouteAnchorClick({ event })
-      ) {
+      if (route === null || navigation === null) {
         return;
       }
-
-      event.preventDefault();
-      navigation.navigate(route.path);
+      const action = routeAnchorClickAction({ event });
+      if (action === "split") {
+        if (navigation.openInSplit(route.path)) event.preventDefault();
+        return;
+      }
+      if (action === "navigate") {
+        event.preventDefault();
+        onNavigate?.();
+        navigation.navigate(route.path);
+      }
     },
-    [navigation, onClick, route],
+    [navigation, onClick, onNavigate, route],
   );
 
   return (

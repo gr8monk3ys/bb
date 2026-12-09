@@ -2,20 +2,17 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   chmod,
   mkdir,
-  mkdtemp,
   readdir,
   readFile,
-  rm,
   stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { Header } from "tar/header";
-import type { EntryTypeName } from "tar/types";
-import { afterEach, describe, expect, it } from "vitest";
+import { Header, type types } from "tar";
+import { makeTempDir } from "@bb/test-helpers";
+import { describe, expect, it } from "vitest";
 import {
   extractServerArchive,
   SERVER_ARCHIVE_VERSION,
@@ -25,22 +22,6 @@ import {
   type ServerArchiveSourceFile,
   writeServerArchive,
 } from "../src/index.js";
-
-const tempDirs: string[] = [];
-
-async function makeTempDir(): Promise<string> {
-  const tempDir = await mkdtemp(path.join(os.tmpdir(), "bb-server-archive-"));
-  tempDirs.push(tempDir);
-  return tempDir;
-}
-
-afterEach(async () => {
-  await Promise.all(
-    tempDirs
-      .splice(0)
-      .map((tempDir) => rm(tempDir, { force: true, recursive: true })),
-  );
-});
 
 const MANIFEST_INPUT: ServerArchiveManifestInput = {
   createdAt: Date.UTC(2026, 8, 15, 12, 0, 0),
@@ -149,13 +130,13 @@ function sha256(body: Buffer): string {
 interface CraftedEntry {
   path: string;
   body?: Buffer;
-  type?: EntryTypeName;
+  type?: types.EntryTypeName;
   linkpath?: string;
   size?: number;
 }
 
 function craftArchive(entries: CraftedEntry[]): Buffer {
-  const chunks: Buffer[] = [];
+  const chunks: Uint8Array[] = [];
   for (const entry of entries) {
     const body = entry.body ?? Buffer.alloc(0);
     const header = new Header({
@@ -228,7 +209,9 @@ describe("writeServerArchive and extractServerArchive", () => {
     expect(archiveBytes.subarray(0, 2)).toEqual(Buffer.from([0x1f, 0x8b]));
     expect(written.sizeBytes).toBe(archiveBytes.length);
     expect(written.sha256).toBe(sha256(archiveBytes));
-    expect((await stat(outPath)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect((await stat(outPath)).mode & 0o777).toBe(0o600);
+    }
     expect(await readdir(path.dirname(outPath))).toEqual(["server.tar.gz"]);
     expect(written.manifest.entries).toEqual(
       tree.files.map((file) => {
@@ -254,7 +237,9 @@ describe("writeServerArchive and extractServerArchive", () => {
       "files",
       ...(tree.files[3]?.archivePath ?? "").split("/"),
     );
-    expect((await stat(toolPath)).mode & 0o100).toBe(0o100);
+    if (process.platform !== "win32") {
+      expect((await stat(toolPath)).mode & 0o100).toBe(0o100);
+    }
   });
 
   it("refuses symbolic link sources and unsafe or conflicting archive paths", async () => {
@@ -525,6 +510,29 @@ describe("extracting crafted archives", () => {
     ]);
     await expectArchiveError(futureManifest.result, ["unsupported_version"]);
   });
+
+  it.each([
+    ["a record without a length", "path=files/bb.db\n"],
+    ["a size that is not a decimal number", "12 size=abc\n"],
+  ])(
+    "rejects a PAX extended header with %s as corrupt",
+    async (_label, record) => {
+      const { result, destinationDir } = await extractCrafted([
+        {
+          path: "PaxHeader/manifest.json",
+          type: "ExtendedHeader",
+          body: Buffer.from(record),
+        },
+        {
+          path: "manifest.json",
+          body: craftedManifest([{ path: "bb.db", body }]),
+        },
+        { path: "files/bb.db", body },
+      ]);
+      await expectArchiveError(result, ["corrupt"]);
+      expect(await readdir(destinationDir)).toEqual([]);
+    },
+  );
 
   it("reports an archive from a bb that didn't record the serverMove experiment as an unsupported version", async () => {
     const olderManifest = Buffer.from(

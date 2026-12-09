@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parsePost, stripMarkdown } from "./parse-post";
+import { parsePost } from "./parse-post";
 
 const SAMPLE = `---
 title: An Agentic IDE That Builds Itself
@@ -119,12 +119,32 @@ lede: Hi
       { kind: "paragraph", text: "![x](javascript:alert(1))" },
     ]);
   });
-});
 
-describe("stripMarkdown", () => {
-  it("drops markers so the lede can go in a meta tag", () => {
-    expect(stripMarkdown("I'm excited to show **bb**, an [IDE](/).")).toBe(
-      "I'm excited to show bb, an IDE.",
+  it("reads plugin guide component lines and leaves near-misses as text", () => {
+    const post = parsePost(
+      "guide",
+      `---
+title: Guide
+date: 2026-08-05
+lede: Hi
+---
+
+Before
+component:plugin-guide
+component:plugin-guide:composer
+component:plugin-guide:
+component:plugin-guide:Composer
+component:other
+`,
     );
+    expect(post.blocks).toEqual([
+      { kind: "paragraph", text: "Before" },
+      { kind: "component", name: "plugin-guide" },
+      { kind: "component", name: "plugin-guide", slide: "composer" },
+      {
+        kind: "paragraph",
+        text: "component:plugin-guide: component:plugin-guide:Composer component:other",
+      },
+    ]);
   });
 });

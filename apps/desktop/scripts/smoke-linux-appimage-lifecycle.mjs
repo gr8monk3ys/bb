@@ -201,13 +201,13 @@ async function processIsLive(pid) {
 }
 
 async function findProcessesExecutingFromMount(mountPath) {
-  const entries = await readdir("/proc", { withFileTypes: true });
+  const entries = await readdir("/proc");
   const processes = [];
   for (const entry of entries) {
-    if (!entry.isDirectory() || !/^\d+$/u.test(entry.name)) {
+    if (!/^\d+$/u.test(entry)) {
       continue;
     }
-    const processInfo = await readProcess(Number(entry.name));
+    const processInfo = await readProcess(Number(entry));
     if (
       processInfo !== null &&
       processInfo.state !== "Z" &&
@@ -376,11 +376,17 @@ async function hostDaemonIsReady({ daemonPort, serverUrl }) {
   }
 }
 
-async function pluginStartupIsSettled(serverUrl) {
+async function pluginStartupIsSettled({ dataDir, serverUrl }) {
   try {
+    const secret = (
+      await readFile(join(dataDir, "local-access-token"), "utf8")
+    ).trim();
     const response = await fetch(
       new URL("/api/v1/system/providers", serverUrl),
-      { signal: AbortSignal.timeout(2_000) },
+      {
+        headers: { authorization: `Bearer bbl_${secret}` },
+        signal: AbortSignal.timeout(2_000),
+      },
     );
     return response.ok;
   } catch {
@@ -416,12 +422,12 @@ async function stopRuntime(runtime) {
 }
 
 async function killIsolatedProcesses({ dataDir, userDataDir }) {
-  const entries = await readdir("/proc", { withFileTypes: true });
+  const entries = await readdir("/proc");
   for (const entry of entries) {
-    if (!entry.isDirectory() || !/^\d+$/u.test(entry.name)) {
+    if (!/^\d+$/u.test(entry)) {
       continue;
     }
-    const pid = Number(entry.name);
+    const pid = Number(entry);
     if (pid === process.pid) {
       continue;
     }
@@ -476,6 +482,7 @@ async function smokeLinuxAppImageLifecycle() {
       BB_DESKTOP_VERSION_CHECK: "0",
       BB_HOST_DAEMON_PORT: String(daemonPort),
       BB_SERVER_PORT: String(serverPort),
+      BB_TELEMETRY: "false",
     };
     delete childEnv.APPIMAGE_EXTRACT_AND_RUN;
     delete childEnv.BB_DESKTOP_APP_URL;
@@ -546,7 +553,11 @@ async function smokeLinuxAppImageLifecycle() {
           (await hostDaemonIsReady({
             daemonPort,
             serverUrl: runtime.serverUrl,
-          })) && (await pluginStartupIsSettled(runtime.serverUrl))
+          })) &&
+          (await pluginStartupIsSettled({
+            dataDir,
+            serverUrl: runtime.serverUrl,
+          }))
         );
       },
       retryErrors: false,

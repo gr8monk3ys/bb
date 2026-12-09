@@ -2,12 +2,13 @@ import { Skeleton } from "@bb/shared-ui/skeleton";
 import { useRef } from "react";
 import { cn } from "@bb/shared-ui/lib/utils";
 import { SidebarFooterCustomizeHeader } from "./SidebarFooterCustomizeHeader";
-import { SIDEBAR_FOOTER_ACTION_CLASS } from "./sidebarRowClasses";
+import { SIDEBAR_FOOTER_ACTION_CLASS } from "@bb/shared-ui/sidebar-row-classes";
 import {
   useMeasureSidebarFooterCapacity,
   useSidebarFooterPreferences,
 } from "./sidebarFooterPreferences";
 import { defineSplit, SplitLoadFailure } from "@/lib/define-split";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 function FooterCustomizePlaceholder({
   onDone,
@@ -24,7 +25,7 @@ function FooterCustomizePlaceholder({
     <div
       className="rounded-lg bg-sidebar-accent/40 py-1"
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !event.defaultPrevented) {
+        if (isNonImeKey(event, "Escape") && !event.defaultPrevented) {
           event.preventDefault();
           onDone();
         }
@@ -37,11 +38,11 @@ function FooterCustomizePlaceholder({
         <div role="status" aria-label="Loading footer customization">
           <div
             ref={footerRowRef}
-            className="relative flex items-center gap-1 py-2 text-xs text-muted-foreground"
+            className="relative flex items-center gap-1 px-3 py-2 text-xs text-muted-foreground"
           >
             <div
               aria-hidden="true"
-              className="flex h-8 w-full items-center px-2 max-md:pointer-coarse:h-9"
+              className="flex h-8 w-full items-center max-md:pointer-coarse:h-9"
             >
               <Skeleton className="h-3 w-2/3 rounded-sm" />
             </div>
@@ -74,5 +75,5 @@ export const LazySidebarFooterCustomize = defineSplit<{ onDone: () => void }>({
     ),
   loading: FooterCustomizePlaceholder,
   error: FooterCustomizePlaceholder,
-  preload: "render",
+  tier: "intent",
 });

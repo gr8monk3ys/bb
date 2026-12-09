@@ -17,29 +17,12 @@ describe("MachineLaunchCommand", () => {
     vi.useRealTimers();
   });
 
-  it("counts the remaining time down while the command is still valid", () => {
-    render(
-      <MachineLaunchCommand
-        command={COMMAND}
-        expiresAt={15 * 60_000}
-        onRegenerate={() => {}}
-      />,
-    );
-    expect(screen.getByRole("status").textContent).toBe(
-      "Command expires in 15:00",
-    );
-    act(() => void vi.advanceTimersByTime(61_000));
-    expect(screen.getByRole("status").textContent).toBe(
-      "Command expires in 13:59",
-    );
-    expect(screen.getByText(COMMAND)).toBeTruthy();
-  });
-
   it("stops offering a copy and offers a replacement once it expires", () => {
     const onRegenerate = vi.fn();
     render(
       <MachineLaunchCommand
         command={COMMAND}
+        windowsCommand="irm windows-command | iex"
         expiresAt={5_000}
         onRegenerate={onRegenerate}
       />,
@@ -54,20 +37,5 @@ describe("MachineLaunchCommand", () => {
     ).toBe(true);
     screen.getByRole("button", { name: "Generate a new command" }).click();
     expect(onRegenerate).toHaveBeenCalledTimes(1);
-  });
-
-  it("stops offering a copy after the server withdraws the command", () => {
-    render(
-      <MachineLaunchCommand
-        command={COMMAND}
-        expiresAt={15 * 60_000}
-        unavailable
-        onRegenerate={() => {}}
-      />,
-    );
-    expect(screen.getByRole("status").textContent).toBe("Command used");
-    expect(
-      screen.getByRole("button", { name: "Copy" }).hasAttribute("disabled"),
-    ).toBe(true);
   });
 });

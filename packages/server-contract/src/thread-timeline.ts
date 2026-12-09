@@ -83,6 +83,13 @@ export const timelineConversationAttachmentsSchema = z.object({
   imageUrls: z.array(z.string()),
   localImagePaths: z.array(z.string()),
   localFilePaths: z.array(z.string()),
+  localFileDetails: z.array(
+    z.object({
+      path: z.string(),
+      name: z.string(),
+      sizeBytes: z.number().int().nonnegative().nullable(),
+    }),
+  ),
 });
 export type TimelineConversationAttachments = z.infer<
   typeof timelineConversationAttachmentsSchema
@@ -108,6 +115,7 @@ export type TimelineConversationTurnRequest = z.infer<
 
 const timelineConversationRowBaseSchema = timelineRowBaseSchema.extend({
   kind: z.literal("conversation"),
+  messageSeq: z.number().int(),
   text: z.string(),
   attachments: timelineConversationAttachmentsSchema.nullable(),
 });
@@ -179,6 +187,10 @@ export const timelineParentChangeSchema = z.object({
 });
 export type TimelineParentChange = z.infer<typeof timelineParentChangeSchema>;
 
+const timelineContentDeferredField = {
+  contentDeferred: z.literal(true).optional(),
+};
+
 const timelineSystemRowBaseSchema = timelineRowBaseSchema.extend({
   kind: z.literal("system"),
   title: z.string(),
@@ -200,6 +212,7 @@ export const timelineGenericOperationSystemRowSchema =
     operationKind: timelineGenericSystemOperationKindSchema,
     reasoningId: z.string().optional(),
     completedAt: z.number().nullable(),
+    ...timelineContentDeferredField,
   });
 
 export const timelineParentChangeSystemRowSchema =
@@ -222,7 +235,7 @@ export const timelineOperationSystemRowSchema = z.discriminatedUnion(
   ],
 );
 
-export const timelineSystemRowSchema = z.union([
+export const timelineSystemRowSchema = z.discriminatedUnion("systemKind", [
   timelineNonOperationSystemRowSchema,
   timelineOperationSystemRowSchema,
 ]);
@@ -274,6 +287,7 @@ export const timelineCommandWorkRowSchema = timelineWorkRowBaseSchema.extend({
   workKind: z.literal("command"),
   callId: z.string(),
   command: z.string(),
+  description: z.string().nullable(),
   cwd: z.string().nullable(),
   source: z.string().nullable(),
   output: z.string(),
@@ -283,6 +297,7 @@ export const timelineCommandWorkRowSchema = timelineWorkRowBaseSchema.extend({
   approvalStatus: timelineApprovalStatusSchema,
   activityIntents: z.array(timelineActivityIntentSchema),
   ...timelineRowPresentationField,
+  ...timelineContentDeferredField,
 });
 export type TimelineCommandWorkRow = z.infer<
   typeof timelineCommandWorkRowSchema
@@ -298,6 +313,7 @@ export const timelineToolWorkRowSchema = timelineWorkRowBaseSchema.extend({
   completedAt: z.number().nullable(),
   approvalStatus: timelineApprovalStatusSchema,
   ...timelineRowPresentationField,
+  ...timelineContentDeferredField,
 });
 export type TimelineToolWorkRow = z.infer<typeof timelineToolWorkRowSchema>;
 
@@ -310,6 +326,7 @@ export const timelineFileChangeWorkRowSchema = timelineWorkRowBaseSchema.extend(
     stderr: z.string().nullable(),
     approvalStatus: timelineApprovalStatusSchema,
     ...timelineRowPresentationField,
+    ...timelineContentDeferredField,
   },
 );
 export type TimelineFileChangeWorkRow = z.infer<
@@ -509,6 +526,22 @@ export type TimelineQuestionWorkRow = z.infer<
   typeof timelineQuestionWorkRowSchema
 >;
 
+/**
+ * The background script a call went on as, once the call itself returned:
+ * the row then stands for the script, which may still be running.
+ */
+export const timelineCallBackgroundScriptSchema = z.object({
+  /** The script's background task, the item a stop is asked for. */
+  itemId: z.string(),
+  /** The id the agent knows the script by. */
+  jobId: z.string(),
+  status: timelineRowStatusSchema,
+  completedAt: z.number().nullable(),
+});
+export type TimelineCallBackgroundScript = z.infer<
+  typeof timelineCallBackgroundScriptSchema
+>;
+
 export interface TimelineDelegationWorkRow extends TimelineWorkRowBase {
   workKind: "delegation";
   callId: string;
@@ -517,14 +550,17 @@ export interface TimelineDelegationWorkRow extends TimelineWorkRowBase {
   background: boolean;
   subagentType: string | null;
   description: string | null;
+  toolArgs?: JsonObject;
   output: string;
   completedAt: number | null;
-  childRows: TimelineRow[];
+  /** Null for a call that did not go on as a background script. */
+  backgroundScript: TimelineCallBackgroundScript | null;
+  childRows: TimelineRow[] | null;
   presentation?: TimelineRowPresentation;
 }
 
-export const timelineDelegationWorkRowSchema: z.ZodType<TimelineDelegationWorkRow> =
-  timelineWorkRowBaseSchema.extend({
+export const timelineDelegationWorkRowSchema = timelineWorkRowBaseSchema.extend(
+  {
     workKind: z.literal("delegation"),
     callId: z.string(),
     toolName: z.string(),
@@ -532,11 +568,35 @@ export const timelineDelegationWorkRowSchema: z.ZodType<TimelineDelegationWorkRo
     background: z.boolean(),
     subagentType: z.string().nullable(),
     description: z.string().nullable(),
+    toolArgs: z.record(z.string(), jsonValueSchema).optional(),
     output: z.string(),
     completedAt: z.number().nullable(),
-    childRows: z.array(z.lazy(() => timelineRowSchema)),
+    backgroundScript: timelineCallBackgroundScriptSchema.nullable(),
+    childRows: z.array(z.lazy(() => timelineRowSchema)).nullable(),
     ...timelineRowPresentationField,
-  });
+  },
+) satisfies z.ZodType<TimelineDelegationWorkRow>;
+
+/** A background script as its provider last reported it. */
+export const timelineBackgroundScriptSchema = z.object({
+  /** The id the agent knows the script by. */
+  jobId: z.string(),
+  /** When the script began, which is before it went to the background. */
+  startedAt: z.number().nullable(),
+  /** The tool call the script is waiting for, in a few words. */
+  currentCall: z.string().nullable(),
+  /** The last thing the script told its thread. */
+  lastNotice: z.string().nullable(),
+  /** The end of what the script printed. */
+  outputTail: z.string().nullable(),
+  /** How many bytes it printed in all. */
+  outputBytes: z.number().int().nonnegative(),
+  /** The script's result, once it has ended. */
+  result: z.string().nullable(),
+});
+export type TimelineBackgroundScript = z.infer<
+  typeof timelineBackgroundScriptSchema
+>;
 
 export const timelineWorkflowWorkRowSchema = timelineWorkRowBaseSchema.extend({
   workKind: z.literal("workflow"),
@@ -546,10 +606,13 @@ export const timelineWorkflowWorkRowSchema = timelineWorkRowBaseSchema.extend({
   description: z.string(),
   model: z.string().nullable(),
   taskStatus: backgroundTaskStatusSchema,
+  stoppable: z.boolean(),
   workflow: workflowProgressSnapshotSchema.nullable(),
   usage: backgroundTaskUsageSchema.nullable(),
   summary: z.string().nullable(),
   error: z.string().nullable(),
+  /** What a background script is doing; null for every other task. */
+  script: timelineBackgroundScriptSchema.nullable(),
   completedAt: z.number().nullable(),
   ...timelineRowPresentationField,
 });
@@ -575,7 +638,7 @@ export type TimelineWorkRow =
   | TimelineDelegationWorkRow
   | TimelineWorkflowWorkRow;
 
-export const timelineWorkRowSchema: z.ZodType<TimelineWorkRow> = z.union([
+export const timelineWorkRowSchema = z.discriminatedUnion("workKind", [
   timelineCommandWorkRowSchema,
   timelineToolWorkRowSchema,
   timelineFileChangeWorkRowSchema,
@@ -592,7 +655,7 @@ export const timelineWorkRowSchema: z.ZodType<TimelineWorkRow> = z.union([
   timelineFormWorkRowSchema,
   timelineDelegationWorkRowSchema,
   timelineWorkflowWorkRowSchema,
-]);
+]) satisfies z.ZodType<TimelineWorkRow>;
 
 export interface TimelineTurnRow extends TimelineRowBase {
   kind: "turn";
@@ -603,16 +666,14 @@ export interface TimelineTurnRow extends TimelineRowBase {
   children: TimelineRow[] | null;
 }
 
-export const timelineTurnRowSchema: z.ZodType<TimelineTurnRow> = z.lazy(() =>
-  timelineRowBaseSchema.extend({
-    kind: z.literal("turn"),
-    turnId: z.string().min(1),
-    status: timelineRowStatusSchema,
-    summaryCount: z.number().int().nonnegative(),
-    completedAt: z.number().nullable(),
-    children: z.array(timelineRowSchema).nullable(),
-  }),
-);
+export const timelineTurnRowSchema = timelineRowBaseSchema.extend({
+  kind: z.literal("turn"),
+  turnId: z.string().min(1),
+  status: timelineRowStatusSchema,
+  summaryCount: z.number().int().nonnegative(),
+  completedAt: z.number().nullable(),
+  children: z.array(z.lazy(() => timelineRowSchema)).nullable(),
+}) satisfies z.ZodType<TimelineTurnRow>;
 
 export type TimelineSourceRow =
   | TimelineConversationRow
@@ -621,65 +682,20 @@ export type TimelineSourceRow =
 
 export type TimelineRow = TimelineSourceRow | TimelineTurnRow;
 
-export const timelineRowSchema: z.ZodType<TimelineRow> = z.lazy(() =>
-  z.union([
+export const timelineRowSchema: z.ZodType<TimelineRow> = z.discriminatedUnion(
+  "kind",
+  [
     timelineConversationRowSchema,
     timelineWorkRowSchema,
     timelineSystemRowSchema,
     timelineTurnRowSchema,
-  ]),
+  ],
 );
 
 export type TimelineToolArgs = JsonObject | null;
 
-export const timelineDeltaSchema = z.object({
-  upsertRows: z.array(timelineRowSchema),
-  rowOrder: z.array(z.string()).optional(),
-});
-export type TimelineDelta = z.infer<typeof timelineDeltaSchema>;
-
-export function computeTimelineRowDelta(
-  prevRows: readonly TimelineRow[],
-  currentRows: readonly TimelineRow[],
-): TimelineDelta {
-  const prevById = new Map<string, string>();
-  for (const row of prevRows) {
-    prevById.set(row.id, JSON.stringify(row));
-  }
-  const upsertRows: TimelineRow[] = [];
-  const rowOrder: string[] = [];
-  let orderChanged = prevRows.length !== currentRows.length;
-  for (const row of currentRows) {
-    rowOrder.push(row.id);
-    if (prevRows[rowOrder.length - 1]?.id !== row.id) {
-      orderChanged = true;
-    }
-    if (prevById.get(row.id) !== JSON.stringify(row)) {
-      upsertRows.push(row);
-    }
-  }
-  return orderChanged ? { upsertRows, rowOrder } : { upsertRows };
-}
-
-export function applyTimelineDelta(
-  prevRows: readonly TimelineRow[],
-  delta: TimelineDelta,
-): TimelineRow[] | null {
-  const byId = new Map<string, TimelineRow>();
-  for (const row of prevRows) {
-    byId.set(row.id, row);
-  }
-  for (const row of delta.upsertRows) {
-    byId.set(row.id, row);
-  }
-  const result: TimelineRow[] = [];
-  const rowOrder = delta.rowOrder ?? prevRows.map((row) => row.id);
-  for (const id of rowOrder) {
-    const row = byId.get(id);
-    if (row === undefined) {
-      return null;
-    }
-    result.push(row);
-  }
-  return result;
-}
+export {
+  timelineRowChildren,
+  withTimelineRowChildren,
+  mapTimelineRowTree,
+} from "./thread-timeline-operations.js";

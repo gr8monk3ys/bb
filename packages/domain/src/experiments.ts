@@ -1,9 +1,16 @@
 import { z } from "zod";
 
 export const experimentKeys = [
-  "changelogPreview",
-  "legacyJitiPluginLoader",
+  "compactExpiredCache",
   "serverMove",
+  "performanceDiagnostics",
+  "pluginUpdates",
+  "serverRoutes",
+  "inlineVisEmbedAssets",
+  "replyToThreads",
+  "bbHarness",
+  "mcpGateway",
+  "sidebarPagination",
 ] as const;
 export const experimentKeySchema = z.enum(experimentKeys);
 export type ExperimentKey = z.infer<typeof experimentKeySchema>;
@@ -11,8 +18,34 @@ export type ExperimentKey = z.infer<typeof experimentKeySchema>;
 export const experimentsSchema = z.record(experimentKeySchema, z.boolean());
 export type Experiments = z.infer<typeof experimentsSchema>;
 
+export const experimentUpdatesSchema = z.partialRecord(
+  experimentKeySchema,
+  z.boolean(),
+);
+export type ExperimentUpdates = z.infer<typeof experimentUpdatesSchema>;
+
 export const defaultExperiments: Experiments = {
-  changelogPreview: false,
-  legacyJitiPluginLoader: false,
+  compactExpiredCache: false,
   serverMove: false,
+  performanceDiagnostics: false,
+  pluginUpdates: false,
+  serverRoutes: false,
+  inlineVisEmbedAssets: false,
+  replyToThreads: false,
+  bbHarness: false,
+  mcpGateway: false,
+  sidebarPagination: false,
+};
+
+export const earlyAdopterExperiments: Experiments = {
+  compactExpiredCache: true,
+  serverMove: false,
+  performanceDiagnostics: false,
+  pluginUpdates: true,
+  serverRoutes: true,
+  inlineVisEmbedAssets: true,
+  replyToThreads: true,
+  bbHarness: true,
+  mcpGateway: true,
+  sidebarPagination: true,
 };

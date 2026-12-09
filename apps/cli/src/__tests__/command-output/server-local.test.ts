@@ -673,6 +673,26 @@ describe("bb server unlock", () => {
     });
   });
 
+  it("refuses while the new server is activating this move", async () => {
+    const dataDir = await makeTempDir("bb-cli-server-lock-");
+    await writeServerMovedFile(dataDir, movedLock());
+    vi.mocked(globalThis.fetch).mockResolvedValue(
+      healthResponse(200, {
+        ok: true,
+        serverMove: { state: "activating", moveId: "move-1" },
+      }),
+    );
+
+    await expect(
+      runCommand(
+        ["server", "unlock", "--data-dir", dataDir, "--yes"],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+
+    expect(await readServerMovedFile(dataDir)).not.toBeNull();
+  });
+
   it("--force unlocks without probing the new server", async () => {
     const dataDir = await makeTempDir("bb-cli-server-lock-");
     await writeServerMovedFile(dataDir, movedLock());
@@ -962,21 +982,6 @@ describe("bb server unlock", () => {
     expect(await readServerMovedFile(dataDir)).not.toBeNull();
   });
 
-  it("reports an unlocked data directory without failing", async () => {
-    const dataDir = await makeTempDir("bb-cli-server-lock-");
-
-    await runCommand(
-      ["server", "unlock", "--data-dir", dataDir, "--json"],
-      register,
-    );
-
-    expect(JSON.parse(collectLogPayloads(vi.mocked(console.log))[0]!)).toEqual({
-      dataDir,
-      unlocked: false,
-      removedConfigKeys: [],
-    });
-  });
-
   it("drops the new server's address and credentials from config.json and keeps everything else", async () => {
     const dataDir = await makeTempDir("bb-cli-server-lock-");
     await writeServerMovedFile(dataDir, movedLock());
@@ -1006,7 +1011,9 @@ describe("bb server unlock", () => {
       customModels: [{ providerId: "codex", model: "gpt-5.4" }],
       customAcpAgents: [{ id: "not a valid agent" }],
     });
-    expect((await stat(configPath)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect((await stat(configPath)).mode & 0o777).toBe(0o600);
+    }
     expect(await readdir(dataDir)).toEqual(["config.json"]);
     expect(JSON.parse(collectLogPayloads(vi.mocked(console.log))[0]!)).toEqual({
       dataDir,
@@ -1059,16 +1066,6 @@ describe("bb server unlock", () => {
     expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
       `Unlocked ${dataDir}. bb on this computer starts the old server again within a few seconds; if bb isn't running, start it with npx bb-app --data-dir ${dataDir}.`,
     ]);
-  });
-
-  it("uses BB_DATA_DIR when --data-dir is omitted", async () => {
-    const dataDir = await makeTempDir("bb-cli-server-lock-");
-    await writeServerMovedFile(dataDir, movedLock());
-    vi.stubEnv("BB_DATA_DIR", dataDir);
-
-    await runCommand(["server", "unlock", "--yes"], register);
-
-    expect(await readServerMovedFile(dataDir)).toBeNull();
   });
 });
 
@@ -1133,24 +1130,6 @@ describe("bb server allow-connect", () => {
       dataDir,
       connectHoldRemoved: true,
     });
-  });
-
-  it("reports a data directory without a hold", async () => {
-    const dataDir = await makeTempDir("bb-cli-server-hold-");
-
-    await runCommand(
-      ["server", "allow-connect", "--data-dir", dataDir],
-      register,
-    );
-    await runCommand(
-      ["server", "allow-connect", "--data-dir", dataDir, "--json"],
-      register,
-    );
-
-    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
-      `${dataDir} has no bb connect hold.`,
-      JSON.stringify({ dataDir, connectHoldRemoved: false }, null, 2),
-    ]);
   });
 });
 

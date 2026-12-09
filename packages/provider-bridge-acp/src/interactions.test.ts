@@ -1,5 +1,6 @@
+import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { CURSOR_ACP_DIALECT } from "./dialect.js";
+import { GROK_ACP_DIALECT } from "./dialect.js";
 import {
   buildAcpApprovalDecisions,
   buildAcpPermissionInteractionPayload,
@@ -53,31 +54,7 @@ describe("buildAcpPermissionInteractionPayload", () => {
     });
   });
 
-  it("keeps a Cursor sub-agent's delegation reading when it asks, like its row", () => {
-    const payload = buildAcpPermissionInteractionPayload({
-      toolCall: {
-        toolCallId: "call-sub",
-        title: "Task: Subagent task",
-        kind: "other",
-        rawInput: { _toolName: "task", description: "Find the bug" },
-      },
-      options: allowDenyOptions,
-      classifyToolCall: CURSOR_ACP_DIALECT.classifyToolCall,
-    });
-
-    expect(payload).toMatchObject({
-      subject: {
-        kind: "tool_use",
-        itemId: "call-sub",
-        presentation: {
-          label: {
-            pending: "Running subagent",
-            completed: "Subagent finished",
-          },
-          title: "Task: Subagent task",
-        },
-      },
-    });
+  it("keeps a Grok Build sub-agent's delegation reading when it asks, like its row", () => {
     const fromStarted = buildAcpPermissionInteractionPayload({
       toolCall: {
         toolCallId: "call-sub-2",
@@ -87,16 +64,23 @@ describe("buildAcpPermissionInteractionPayload", () => {
           toolCallId: "call-sub-2",
           title: "Task: Subagent task",
           kind: "other",
-          rawInput: { _toolName: "task" },
+          rawInput: {},
+          _meta: { "x.ai/tool": { name: "spawn_subagent" } },
         },
       },
       options: allowDenyOptions,
-      classifyToolCall: CURSOR_ACP_DIALECT.classifyToolCall,
+      classifyToolCall: GROK_ACP_DIALECT.classifyToolCall,
     });
     expect(fromStarted).toMatchObject({
       subject: {
         kind: "tool_use",
-        presentation: { label: { pending: "Running subagent" } },
+        itemId: "call-sub-2",
+        presentation: {
+          label: {
+            pending: "Running subagent",
+            completed: "Subagent finished",
+          },
+        },
       },
     });
   });
@@ -119,6 +103,30 @@ describe("buildAcpPermissionInteractionPayload", () => {
         presentation: {
           label: { pending: "Reading file", completed: "Read file" },
           title: "hosts",
+        },
+      },
+    });
+  });
+
+  it("asks to read an image as a file read, since the image row carries no label", () => {
+    const payload = buildAcpPermissionInteractionPayload({
+      toolCall: {
+        toolCallId: "call-image",
+        title: "File ../../../tmp/shot.png",
+        kind: "read",
+        locations: [{ path: "/tmp/shot.png" }],
+      },
+      options: allowDenyOptions,
+    });
+
+    expect(payload).toMatchObject({
+      subject: {
+        kind: "tool_use",
+        tool: "read",
+        presentation: {
+          label: { pending: "Reading file", completed: "Read file" },
+          icon: { glyph: "FileText" },
+          title: "shot.png",
         },
       },
     });
@@ -252,7 +260,7 @@ describe("buildAcpPermissionInteractionPayload file-change subjects", () => {
       subject: {
         kind: "file_change",
         itemId: "write-tool-1",
-        writeScope: "/tmp/qa-1719/notes.md",
+        writeScope: path.normalize("/tmp/qa-1719/notes.md"),
         sessionGrant: null,
       },
     });
@@ -339,7 +347,10 @@ describe("buildAcpPermissionInteractionPayload file-change subjects", () => {
     });
 
     expect(payload).toMatchObject({
-      subject: { kind: "file_change", writeScope: "/tmp/qa-1719/notes.md" },
+      subject: {
+        kind: "file_change",
+        writeScope: path.normalize("/tmp/qa-1719/notes.md"),
+      },
     });
   });
 });
@@ -429,7 +440,7 @@ describe("permission reason", () => {
       kind: "approval",
       subject: {
         kind: "file_change",
-        writeScope: "/workspace/app/notes/todo.md",
+        writeScope: path.resolve("/workspace/app/notes/todo.md"),
       },
     });
   });

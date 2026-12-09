@@ -8,7 +8,6 @@ import {
 import { HugeiconsIcon, type IconSvgElement } from "@hugeicons/react";
 import Alert02Icon from "@hugeicons/core-free-icons/Alert02Icon";
 import AlertCircleIcon from "@hugeicons/core-free-icons/AlertCircleIcon";
-import Archive03Icon from "@hugeicons/core-free-icons/Archive03Icon";
 import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
 import ArrowLeft01Icon from "@hugeicons/core-free-icons/ArrowLeft01Icon";
 import ArrowRight01Icon from "@hugeicons/core-free-icons/ArrowRight01Icon";
@@ -23,7 +22,6 @@ import CheckmarkCircle02Icon from "@hugeicons/core-free-icons/CheckmarkCircle02I
 import CircleIcon from "@hugeicons/core-free-icons/CircleIcon";
 import ComputerTerminal01Icon from "@hugeicons/core-free-icons/ComputerTerminal01Icon";
 import Copy01Icon from "@hugeicons/core-free-icons/Copy01Icon";
-import DashedLineCircleIcon from "@hugeicons/core-free-icons/DashedLineCircleIcon";
 import Delete02Icon from "@hugeicons/core-free-icons/Delete02Icon";
 import Download01Icon from "@hugeicons/core-free-icons/Download01Icon";
 import Edit02Icon from "@hugeicons/core-free-icons/Edit02Icon";
@@ -37,6 +35,7 @@ import FolderIcon from "@hugeicons/core-free-icons/Folder01Icon";
 import FolderSyncIcon from "@hugeicons/core-free-icons/FolderSyncIcon";
 import FolderUnknownIcon from "@hugeicons/core-free-icons/FolderUnknownIcon";
 import HelpCircleIcon from "@hugeicons/core-free-icons/HelpCircleIcon";
+import Home07Icon from "@hugeicons/core-free-icons/Home07Icon";
 import InformationCircleIcon from "@hugeicons/core-free-icons/InformationCircleIcon";
 import Loading03Icon from "@hugeicons/core-free-icons/Loading03Icon";
 import MessageQuestionIcon from "@hugeicons/core-free-icons/MessageQuestionIcon";
@@ -55,7 +54,9 @@ import UnavailableIcon from "@hugeicons/core-free-icons/UnavailableIcon";
 import WorkflowCircle03Icon from "@hugeicons/core-free-icons/WorkflowCircle03Icon";
 import ZapIcon from "@hugeicons/core-free-icons/ZapIcon";
 import { useSyncExternalStore } from "react";
+import { parseMachineIconName } from "@bb/domain/machine-icon";
 import { cn } from "../../lib/utils";
+import { MachineKindIcon } from "./machine-icon";
 import {
   EXTENDED_ICON_NAMES,
   getAppIcon,
@@ -66,6 +67,7 @@ import {
   getExtendedIcons,
   subscribeExtendedIcons,
 } from "./icon-registry";
+import { ArchiveIcon } from "./archive-icon";
 
 const SectionAddStrokeRoundedIcon: IconSvgElement = [
   [
@@ -157,7 +159,7 @@ const SectionMoveStrokeRoundedIcon: IconSvgElement = [
 const CORE_ICON_MAP = {
   AlertCircle: AlertCircleIcon,
   AlertTriangle: Alert02Icon,
-  Archive: Archive03Icon,
+  Archive: ArchiveIcon,
   Bot: BotIcon,
   Bug: Bug01Icon,
   Check: Tick02Icon,
@@ -184,6 +186,7 @@ const CORE_ICON_MAP = {
   FolderSync: FolderSyncIcon,
   FolderUnknown: FolderUnknownIcon,
   Folder02: Folder02Icon,
+  Home: Home07Icon,
   Info: InformationCircleIcon,
   ListTodo: CheckListIcon,
   Loading: Loading03Icon,
@@ -198,7 +201,7 @@ const CORE_ICON_MAP = {
   SectionMove: SectionMoveStrokeRoundedIcon,
   Settings: Settings01Icon,
   SlidersHorizontal: SlidersHorizontalIcon,
-  Spinner: DashedLineCircleIcon,
+  Spinner: Loading03Icon,
   Target: Target02Icon,
   Terminal: ComputerTerminal01Icon,
   Toolbox: ToolboxIcon,
@@ -273,7 +276,24 @@ class IconErrorBoundary extends Component<
   }
 }
 
-export function Icon({ name, fallback = "Zap", ...props }: IconProps) {
+export function Icon(props: IconProps) {
+  const machine = parseMachineIconName(props.name);
+  if (machine !== null) {
+    return (
+      <MachineKindIcon
+        kind={machine.kind}
+        mark={machine.mark}
+        className={props.className}
+        style={props.style}
+        aria-hidden={props["aria-hidden"]}
+        aria-label={props["aria-label"]}
+      />
+    );
+  }
+  return <NamedIcon {...props} />;
+}
+
+function NamedIcon({ name, fallback = "Zap", ...props }: IconProps) {
   const ancestors = useContext(IconAncestors);
   const custom = useSyncExternalStore(
     subscribeAppIcons,

@@ -48,7 +48,9 @@ describe("browser credential output", () => {
         (program) => registerBrowserCommands(program, () => "http://server"),
       );
       expect(JSON.parse(await readFile(output, "utf8"))).toEqual(connection);
-      expect((await stat(output)).mode & 0o777).toBe(0o600);
+      if (process.platform !== "win32") {
+        expect((await stat(output)).mode & 0o777).toBe(0o600);
+      }
       expect(
         JSON.stringify(collectLogPayloads(vi.mocked(console.log))),
       ).not.toContain("private-token");
@@ -75,34 +77,6 @@ describe("browser cookie import output", () => {
     "--generation",
     "generation",
   ];
-  it("prints importable sources with readiness and cookie counts", async () => {
-    stubServerApi({
-      "v1.desktop-browsers.import-sources.$post": vi.fn(async () => ({
-        sources: [
-          {
-            id: "chrome",
-            name: "Google Chrome",
-            profiles: [
-              { directory: "Default", name: "Person 1", cookieCount: 4 },
-            ],
-          },
-          {
-            id: "safari",
-            name: "Safari",
-            profiles: [],
-            unavailable: "needsFullDiskAccess",
-          },
-        ],
-      })),
-    });
-    await runCommand(
-      ["browser", "import-sources", ...instanceFlags],
-      (program) => registerBrowserCommands(program, () => "http://server"),
-    );
-    expect(collectLogLines(vi.mocked(console.log))).toEqual([
-      'chrome  ready  Default "Person 1" (4)\nsafari  needsFullDiskAccess',
-    ]);
-  });
   it.each(["chrome", `storage-${"a".repeat(64)}`])(
     "sends the %s import request and reports skipped hosts or the failure reason",
     async (sourceId) => {
@@ -154,12 +128,12 @@ describe("browser cookie import output", () => {
           "Default",
         ],
         (program) => registerBrowserCommands(program, () => "http://server"),
+      ).catch((error: unknown) => error);
+      expect(collectLogLines(vi.mocked(console.log))).toEqual([]);
+      expect(console.error).toHaveBeenCalledWith(
+        "Error: Import failed: Quit the browser first so its cookie database can be read.",
       );
-      expect(collectLogLines(vi.mocked(console.log))).toEqual([
-        "Import failed: Quit the browser first so its cookie database can be read.",
-      ]);
-      expect(process.exitCode).toBe(1);
-      process.exitCode = undefined;
+      expect(process.exit).toHaveBeenCalledWith(1);
     },
   );
 });
