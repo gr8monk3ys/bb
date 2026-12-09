@@ -39,6 +39,7 @@ import {
 } from "./provider-maintenance.js";
 
 const temporaryDirectories: string[] = [];
+const describeOnPosix = process.platform === "win32" ? describe.skip : describe;
 
 afterEach(async () => {
   await Promise.all(
@@ -48,7 +49,7 @@ afterEach(async () => {
   );
 });
 
-describe("Pi provider maintenance with a Bun-managed executable", () => {
+describeOnPosix("Pi provider maintenance with a Bun-managed executable", () => {
   it("updates through Bun when the resolved Pi command is a wrapper around Bun's global binary", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "bb-pi-bun-update-"));
     temporaryDirectories.push(root);
@@ -60,7 +61,7 @@ describe("Pi provider maintenance with a Bun-managed executable", () => {
       mkdir(path.dirname(probeState.executablePath), { recursive: true }),
     ]);
     await Promise.all([
-      writeFile(bunPi, "#!/bin/sh\nprintf '0.84.0\\n'\n", { mode: 0o755 }),
+      writeFile(bunPi, "#!/bin/sh\nprintf '0.84.3\\n'\n", { mode: 0o755 }),
       writeFile(
         probeState.executablePath,
         `#!/bin/sh\nexec "${bunPi}" "$@"\n`,
@@ -72,8 +73,8 @@ describe("Pi provider maintenance with a Bun-managed executable", () => {
       chmod(probeState.executablePath, 0o755),
     ]);
 
-    const status = await getPiProviderInstallationStatus();
-    const run = await getPiProviderInstallationRun("update");
+    const status = await getPiProviderInstallationStatus(process.env, true);
+    const run = await getPiProviderInstallationRun(process.env, "update");
 
     expect(status.installAction?.command).toBe(
       "bun add -g @earendil-works/pi-coding-agent@latest",
@@ -87,10 +88,13 @@ describe("Pi provider maintenance with a Bun-managed executable", () => {
     });
 
     vi.clearAllMocks();
-    const compatibilityStatus = await getPiProviderInstallationStatus(false);
+    const compatibilityStatus = await getPiProviderInstallationStatus(
+      process.env,
+      false,
+    );
     expect(compatibilityStatus).toMatchObject({
       installed: true,
-      currentVersion: "0.84.0",
+      currentVersion: "0.84.3",
       latestVersion: null,
       versionUnsupported: false,
     });

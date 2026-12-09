@@ -1,6 +1,13 @@
 // @vitest-environment jsdom
 
+import { ApplicationUrlDialog } from "@/components/ApplicationUrlDialog";
+import { resolveApplicationUrlConfirmation } from "@/lib/application-url";
 import { LazyMarkdownHtml } from "./lazy-markdown-html";
+import { AppNavigationHostProvider } from "@/lib/app-navigation-host";
+import {
+  LOCAL_FILE_TEST_HOST_ID,
+  createMarkdownLocalFileHostTestWrapper,
+} from "@/test/fixtures/markdown-local-file-host";
 
 import {
   act,
@@ -10,9 +17,10 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { highlightMarkdownCode } from "./markdown-code-highlight";
 import { MarkdownPreview } from "./markdown-preview";
+import { MARKDOWN_TABLE_START_OFFSET_VARIABLE } from "./markdown-table-breakout";
 import {
   MarkdownLocalFileContextMenuContext,
   type MarkdownLinkRouting,
@@ -23,6 +31,7 @@ const workspaceLinkRouting = {
     absoluteLinks: {
       kind: "trusted-host",
     },
+    hostId: null,
     relativeLinks: {
       baseDir: "/workspace",
       rootPath: "/workspace",
@@ -31,9 +40,17 @@ const workspaceLinkRouting = {
   },
 } satisfies MarkdownLinkRouting;
 
-beforeAll(() => LazyMarkdownHtml.preload());
+const inlineCodeLinkRouting = {
+  localFile: {
+    ...workspaceLinkRouting.localFile,
+    hostId: LOCAL_FILE_TEST_HOST_ID,
+  },
+} satisfies MarkdownLinkRouting;
+
+await LazyMarkdownHtml.preload();
 
 afterEach(() => {
+  resolveApplicationUrlConfirmation("cancel");
   cleanup();
   window.localStorage.clear();
   vi.unstubAllGlobals();
@@ -144,7 +161,7 @@ describe("MarkdownPreview", () => {
     ).toBe(true);
     expect(
       breakouts.every(
-        (breakout) => breakout?.style.getPropertyValue("--md-content-w") === "",
+        (breakout) => breakout?.style.getPropertyValue("--md-content-w") !== "",
       ),
     ).toBe(true);
     notifyResize();
@@ -198,7 +215,7 @@ describe("MarkdownPreview", () => {
     notifyResize();
     expect(
       flushBreakout?.style.getPropertyValue("--md-table-breakout-max"),
-    ).toBe("300px");
+    ).toBe("calc(300px - 2rem)");
     flush.unmount();
 
     const roomy = renderClipped(600);
@@ -207,7 +224,7 @@ describe("MarkdownPreview", () => {
     notifyResize();
     expect(
       roomyBreakout?.style.getPropertyValue("--md-table-breakout-max"),
-    ).toBe("500px");
+    ).toBe("calc(500px - 2rem)");
     roomy.unmount();
 
     const sheet = document.createElement("style");
@@ -226,8 +243,143 @@ describe("MarkdownPreview", () => {
     notifyResize();
     expect(
       rootedBreakout?.style.getPropertyValue("--md-table-breakout-max"),
-    ).toBe("300px");
+    ).toBe("calc(300px - 2rem)");
     sheet.remove();
+    rooted.unmount();
+
+    const startAlignedSheet = document.createElement("style");
+    startAlignedSheet.textContent = `.start-aligned [data-markdown-preview] { ${MARKDOWN_TABLE_START_OFFSET_VARIABLE}: 0px; }`;
+    document.head.appendChild(startAlignedSheet);
+    const startAligned = render(
+      <div
+        className="start-aligned"
+        data-left="0"
+        data-width="1200"
+        style={{ overflowX: "hidden" }}
+      >
+        <MarkdownPreview content={"| A |\n| - |\n| B |"} />
+      </div>,
+    );
+    const startAlignedBreakout =
+      startAligned.container.querySelector("table")?.parentElement
+        ?.parentElement;
+    notifyResize();
+    expect(
+      startAlignedBreakout?.style.getPropertyValue("--md-table-breakout-max"),
+    ).toBe("calc(1100px - 1rem)");
+    startAlignedSheet.remove();
+  });
+
+  it("sizes a table from the last measured column before its first paint, so it never lays out wider and then rewraps", () => {
+    mockResizeObserverDeliveries();
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      bottom: 100,
+      height: 100,
+      left: 0,
+      right: 342,
+      top: 0,
+      width: 342,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const { container } = render(
+      <MarkdownPreview content={"| A |\n| - |\n| B |"} />,
+    );
+    const breakout = container.querySelector("table")?.parentElement
+      ?.parentElement as HTMLElement;
+    expect(breakout.style.getPropertyValue("--md-content-w")).not.toBe("");
+  });
+
+  it("starts a table from the geometry its own column last measured, never from another column's", () => {
+    const { notifyResize } = mockResizeObserverDeliveries();
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        const width = this.isConnected
+          ? Number(this.closest<HTMLElement>("[data-width]")?.dataset.width)
+          : 0;
+        return {
+          bottom: 10,
+          height: 10,
+          left: 0,
+          right: width,
+          top: 0,
+          width,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        };
+      },
+    );
+    const column = (width: number, content: string) => (
+      <div data-timeline-row-list="top-level" data-width={String(width)}>
+        <div data-message-column="assistant">
+          <MarkdownPreview content={content} />
+        </div>
+      </div>
+    );
+    const view = render(
+      <>
+        {column(712, "| A |\n| - |\n| B |")}
+        {column(265, "| C |\n| - |\n| D |")}
+      </>,
+    );
+    const widths = Array.from(
+      view.container.querySelectorAll("table"),
+      (table) =>
+        table.parentElement?.parentElement?.style.getPropertyValue(
+          "--md-content-w",
+        ),
+    );
+    expect(widths).toEqual(["712px", "265px"]);
+    view.unmount();
+    notifyResize();
+  });
+
+  it("forgets a column's table geometry when the column resizes, even with no table mounted", async () => {
+    const { notifyResize } = mockResizeObserverDeliveries();
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        const width = this.isConnected
+          ? Number(this.closest<HTMLElement>("[data-width]")?.dataset.width)
+          : 0;
+        return {
+          bottom: 10,
+          height: 10,
+          left: 0,
+          right: width,
+          top: 0,
+          width,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        };
+      },
+    );
+    const column = (width: number, content: string) => (
+      <div data-timeline-row-list="top-level" data-width={String(width)}>
+        <div data-message-column="assistant">
+          <MarkdownPreview content={content} />
+        </div>
+      </div>
+    );
+    const view = render(column(712, "| A |\n| - |\n| B |"));
+    notifyResize();
+    view.rerender(column(712, "No table."));
+    await act(async () => {});
+    notifyResize();
+    view.rerender(column(390, "No table."));
+    notifyResize();
+    view.rerender(column(390, "| C |\n| - |\n| D |"));
+    expect(
+      view.container
+        .querySelector("table")
+        ?.parentElement?.parentElement?.style.getPropertyValue(
+          "--md-content-w",
+        ),
+    ).toBe("390px");
+    view.unmount();
+    notifyResize();
   });
 
   it("skips height-only resize events for tables", () => {
@@ -252,7 +404,7 @@ describe("MarkdownPreview", () => {
     );
     const breakout = container.querySelector("table")?.parentElement
       ?.parentElement as HTMLElement;
-    expect(breakout.style.getPropertyValue("--md-content-w")).toBe("");
+    expect(breakout.style.getPropertyValue("--md-content-w")).not.toBe("");
     notifyResize();
     expect(breakout.style.getPropertyValue("--md-content-w")).toBe("320px");
 
@@ -321,23 +473,107 @@ describe("MarkdownPreview", () => {
     expect(code.querySelectorAll("span.sh__line")).toHaveLength(2);
   });
 
-  it("renders inline-code Markdown file paths as local file links", () => {
+  it.each([
+    ["README.md", "/workspace/README.md", null],
+    ["docs/guide.markdown:4", "/workspace/docs/guide.markdown", 4],
+    ["src/app.ts", "/workspace/src/app.ts", null],
+    ["src/app.ts:42", "/workspace/src/app.ts", 42],
+    ["src/app.ts:42:3", "/workspace/src/app.ts", 42],
+    ["package.json:12:3", "/workspace/package.json", 12],
+    ["./scripts/run", "/workspace/scripts/run", null],
+    ["scripts/run:7", "/workspace/scripts/run", 7],
+    ["/workspace/scripts/run", "/workspace/scripts/run", null],
+    ["./scripts/run:7:2", "/workspace/scripts/run", 7],
+    ["Dockerfile:8", "/workspace/Dockerfile", 8],
+    [".gitignore", "/workspace/.gitignore", null],
+    ["/workspace/src/app.ts:9:2", "/workspace/src/app.ts", 9],
+    ["C:\\repo\\src\\app.ts:12:3", "C:\\repo\\src\\app.ts", 12],
+  ])(
+    "opens inline-code file reference %s at its line",
+    async (reference, path, line) => {
+      const { wrapper } = createMarkdownLocalFileHostTestWrapper(() => true);
+      render(
+        <MarkdownPreview
+          content={`Read \`${reference}\`.`}
+          linkRouting={inlineCodeLinkRouting}
+        />,
+        { wrapper },
+      );
+
+      const link = await screen.findByRole("link", { name: reference });
+      expect(link.getAttribute("href")).toBe(
+        `${path.startsWith("C:") ? "file:///C:/repo/src/app.ts" : `file://${path}`}${line === null ? "" : `#L${line}`}`,
+      );
+      fireEvent.click(link);
+      expect(
+        workspaceLinkRouting.localFile.onOpenLink,
+      ).toHaveBeenCalledExactlyOnceWith({
+        path,
+        lineRange:
+          line === null ? null : { startLineNumber: line, endLineNumber: line },
+        openTargetId: null,
+      });
+    },
+  );
+
+  it.each([
+    "origin/main",
+    "...[origin/main]",
+    "feature/my-branch",
+    "scripts/run",
+    "orange",
+    "npm.test()",
+    "cat src/app.ts",
+    "https://example.com/app.ts:42",
+    "src/app.ts:0",
+    "src/app.ts:9007199254740992",
+    "../outside.ts:4",
+    "src/app.ts?raw",
+  ])("keeps non-file inline code %s literal", (reference) => {
+    const { pathsExist, wrapper } = createMarkdownLocalFileHostTestWrapper(
+      () => true,
+    );
     render(
       <MarkdownPreview
-        content="Read `README.md`, `docs/guide.markdown:4`, and `src/app.ts`."
-        linkRouting={workspaceLinkRouting}
+        content={`Read \`${reference}\`.`}
+        linkRouting={inlineCodeLinkRouting}
       />,
+      { wrapper },
+    );
+
+    expect(screen.queryByRole("link", { name: reference })).toBeNull();
+    expect(screen.getByText(reference).tagName).toBe("CODE");
+    expect(pathsExist).not.toHaveBeenCalled();
+  });
+
+  it("links only inline-code file references that exist on the host, checked in one batch", async () => {
+    const { pathsExist, wrapper } = createMarkdownLocalFileHostTestWrapper(
+      (path) => path === "/workspace/src/app.ts",
+    );
+    render(
+      <MarkdownPreview
+        content="Edit `src/app.ts:4`, `scheduler.py`, `thread.idle`, and `bb.app`."
+        linkRouting={inlineCodeLinkRouting}
+      />,
+      { wrapper },
     );
 
     expect(
-      screen.getByRole("link", { name: "README.md" }).getAttribute("href"),
-    ).toBe("file:///workspace/README.md");
-    expect(
-      screen
-        .getByRole("link", { name: "docs/guide.markdown:4" })
-        .getAttribute("href"),
-    ).toBe("file:///workspace/docs/guide.markdown#L4");
-    expect(screen.getByText("src/app.ts").tagName).toBe("CODE");
+      (await screen.findByRole("link", { name: "src/app.ts:4" })).getAttribute(
+        "href",
+      ),
+    ).toBe("file:///workspace/src/app.ts#L4");
+    for (const reference of ["scheduler.py", "thread.idle", "bb.app"]) {
+      expect(screen.queryByRole("link", { name: reference })).toBeNull();
+      expect(screen.getByText(reference).tagName).toBe("CODE");
+    }
+    expect(pathsExist).toHaveBeenCalledOnce();
+    expect([...pathsExist.mock.calls[0]![0].paths].sort()).toEqual([
+      "/workspace/bb.app",
+      "/workspace/scheduler.py",
+      "/workspace/src/app.ts",
+      "/workspace/thread.idle",
+    ]);
   });
 
   it("preserves inline commands ending in Markdown paths as code", () => {
@@ -410,6 +646,7 @@ describe("MarkdownPreview", () => {
           content="See [notes](/workspace/notes/todo.md) and [app](/workspace/src/app.ts)."
           linkRouting={{
             localFile: {
+              hostId: null,
               absoluteLinks: { kind: "trusted-host" },
               onOpenLink: vi.fn(() => true),
             },
@@ -430,11 +667,18 @@ describe("MarkdownPreview", () => {
     expect(screen.queryByText(/Open with/)).toBeNull();
   });
 
-  it("leaves inline-code Markdown paths as code without local file routing", () => {
-    render(<MarkdownPreview content="Read `README.md`." />);
+  it("keeps file references inside fenced code literal", () => {
+    const { container } = render(
+      <MarkdownPreview
+        content={"```text\nsrc/app.ts:42:3\n```"}
+        linkRouting={workspaceLinkRouting}
+      />,
+    );
 
-    expect(screen.queryByRole("link", { name: "README.md" })).toBeNull();
-    expect(screen.getByText("README.md").tagName).toBe("CODE");
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(requireElement(container, "pre code").textContent).toBe(
+      "src/app.ts:42:3",
+    );
   });
 
   it("renders sanitized HTML video and source URLs through local file routing", () => {
@@ -580,6 +824,195 @@ describe("MarkdownPreview", () => {
     ).toBe(href);
   });
 
+  it("scrolls in-page fragment links to their target inside the same preview", () => {
+    const onOpenLink = vi.fn(() => true);
+    const scrolled: string[] = [];
+    vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (
+      this: Element,
+    ) {
+      scrolled.push(this.id);
+    });
+    render(
+      <>
+        <MarkdownPreview
+          content="## Plain heading"
+          linkRouting={{ headingAnchors: true }}
+        />
+        <MarkdownPreview
+          allowHtml
+          content={
+            '[Heading](#plain-heading) [Anchor](#block-1) [Missing](#nowhere)\n\n## Plain heading\n\n## Plain heading\n\n<a id="block-1"></a>'
+          }
+          linkRouting={{ headingAnchors: true, onOpenLink }}
+        />
+      </>,
+    );
+
+    for (const name of ["Heading", "Anchor", "Missing"]) {
+      const link = screen.getByRole("link", { name });
+      expect(link.getAttribute("target")).toBeNull();
+      expect(fireEvent.click(link)).toBe(false);
+    }
+
+    expect(scrolled).toEqual([
+      "user-content-plain-heading",
+      "user-content-block-1",
+    ]);
+    expect(
+      document.querySelectorAll('[id="user-content-plain-heading-1"]'),
+    ).toHaveLength(1);
+    expect(onOpenLink).not.toHaveBeenCalled();
+  });
+
+  it("leaves modified clicks on web links to the platform", () => {
+    const onOpenLink = vi.fn(() => true);
+    render(
+      <MarkdownPreview
+        content="[docs](https://example.com/docs)"
+        linkRouting={{ onOpenLink }}
+      />,
+    );
+    const link = screen.getByRole("link", { name: "docs" });
+
+    expect(fireEvent.click(link, { metaKey: true })).toBe(true);
+    expect(fireEvent.click(link, { ctrlKey: true })).toBe(true);
+    expect(onOpenLink).not.toHaveBeenCalled();
+
+    expect(fireEvent.click(link)).toBe(false);
+    expect(onOpenLink).toHaveBeenCalledWith({
+      href: "https://example.com/docs",
+    });
+  });
+
+  it("opens web links through the app navigation host when the surface has no link handler", () => {
+    const openUrl = vi.fn(() => true);
+    render(
+      <AppNavigationHostProvider capabilities={{ openUrl }}>
+        <MarkdownPreview content="[docs](https://example.com/docs)" />
+      </AppNavigationHostProvider>,
+    );
+
+    expect(fireEvent.click(screen.getByRole("link", { name: "docs" }))).toBe(
+      false,
+    );
+    expect(openUrl).toHaveBeenCalledWith({ url: "https://example.com/docs" });
+  });
+
+  it("routes editor file links to the local file handler with their editor", () => {
+    const onOpenLink = vi.fn(() => true);
+    const onOpenLocalFileLink = vi.fn(() => true);
+
+    render(
+      <MarkdownPreview
+        content="Open [review](devin://file/Users/me/.bb/artifacts/thr_1/review.diff) or [cursor](Cursor://file/workspace/My%20App.ts:12:3)."
+        linkRouting={{
+          localFile: {
+            hostId: null,
+            absoluteLinks: { kind: "trusted-host" },
+            onOpenLink: onOpenLocalFileLink,
+          },
+          onOpenLink,
+        }}
+      />,
+    );
+
+    const review = screen.getByRole("link", { name: "review" });
+    expect(review.getAttribute("href")).toBe(
+      "file:///Users/me/.bb/artifacts/thr_1/review.diff",
+    );
+    fireEvent.click(review);
+    fireEvent.click(screen.getByRole("link", { name: "cursor" }));
+
+    expect(onOpenLocalFileLink.mock.calls).toEqual([
+      [
+        {
+          lineRange: null,
+          openTargetId: "devin-desktop",
+          path: "/Users/me/.bb/artifacts/thr_1/review.diff",
+        },
+      ],
+      [
+        {
+          lineRange: { endLineNumber: 12, startLineNumber: 12 },
+          openTargetId: "cursor",
+          path: "/workspace/My App.ts",
+        },
+      ],
+    ]);
+    expect(onOpenLink).not.toHaveBeenCalled();
+  });
+
+  it("keeps editor file links through the sanitized HTML path", () => {
+    const onOpenLocalFileLink = vi.fn(() => true);
+
+    const { container } = render(
+      <MarkdownPreview
+        allowHtml
+        content={
+          'Press <kbd>Enter</kbd> for [review](devin://file/tmp/review.diff) or <a href="vscode://file/tmp/a.ts">code</a>, not <a href="javascript:alert(1)">script</a> or <a href="devin://chat-plugin/install?source=https://example.invalid/plugin">install</a>.'
+        }
+        linkRouting={{
+          localFile: {
+            hostId: null,
+            absoluteLinks: { kind: "trusted-host" },
+            onOpenLink: onOpenLocalFileLink,
+          },
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "review" }));
+    fireEvent.click(screen.getByRole("link", { name: "code" }));
+
+    expect(container.querySelectorAll("a")).toHaveLength(2);
+    expect(onOpenLocalFileLink.mock.calls).toEqual([
+      [
+        {
+          lineRange: null,
+          openTargetId: "devin-desktop",
+          path: "/tmp/review.diff",
+        },
+      ],
+      [{ lineRange: null, openTargetId: "vscode", path: "/tmp/a.ts" }],
+    ]);
+  });
+
+  it("renders links with blocked protocols as inert text", () => {
+    const onOpenLink = vi.fn(() => true);
+    const onOpenLocalFileLink = vi.fn(() => true);
+
+    const { container } = render(
+      <MarkdownPreview
+        content={
+          "[script](javascript:alert(1)) [data](data:text/html,hi) [unknown](ms-msdt:/id) [install](devin://chat-plugin/install?source=https://example.invalid/plugin) [command](vscode://command/workbench.action.terminal.new) [query](vscode://file/tmp/a.ts?windowId=_blank) [empty]()"
+        }
+        linkRouting={{
+          localFile: {
+            hostId: null,
+            absoluteLinks: { kind: "trusted-host" },
+            onOpenLink: onOpenLocalFileLink,
+          },
+          onOpenLink,
+        }}
+      />,
+    );
+
+    expect(container.querySelectorAll("a")).toHaveLength(0);
+    for (const name of [
+      "script",
+      "data",
+      "unknown",
+      "install",
+      "command",
+      "query",
+      "empty",
+    ]) {
+      fireEvent.click(screen.getByText(name));
+    }
+    expect(onOpenLink).not.toHaveBeenCalled();
+    expect(onOpenLocalFileLink).not.toHaveBeenCalled();
+  });
+
   it("rewrites localhost link hrefs without changing the visible text", () => {
     const displayedText = "http://127.0.0.1:5173";
 
@@ -595,39 +1028,167 @@ describe("MarkdownPreview", () => {
     );
   });
 
-  it("keeps a rewritten link mounted across unrelated preview rerenders", () => {
-    const content = "Open [preview](http://localhost:5173/demo).";
+  it.each([false, true])(
+    "keeps links and inline code mounted when link routing and thread mentions change identity (incrementalBlocks=%s)",
+    (incrementalBlocks) => {
+      const content =
+        "See [docs](https://example.com/docs) and `inline_code` here.";
+      const routing = (): MarkdownLinkRouting => ({
+        onOpenLink: () => true,
+        localImage: {
+          absolutePaths: { kind: "trusted-host" },
+          resolveSrc: ({ path }) => `/files${path}`,
+        },
+      });
+      const { container, rerender } = render(
+        <MarkdownPreview
+          content={content}
+          incrementalBlocks={incrementalBlocks}
+          linkRouting={routing()}
+          threadMentions={{ mentions: [], preserveSoftBreaks: false }}
+        />,
+      );
+      const link = screen.getByRole("link", { name: "docs" });
+      const code = container.querySelector("code");
+
+      rerender(
+        <MarkdownPreview
+          content={content}
+          incrementalBlocks={incrementalBlocks}
+          linkRouting={routing()}
+          threadMentions={{ mentions: [], preserveSoftBreaks: false }}
+        />,
+      );
+
+      expect(screen.getByRole("link", { name: "docs" })).toBe(link);
+      expect(container.querySelector("code")).toBe(code);
+    },
+  );
+
+  it("routes a link through the latest handler after routing changes", () => {
+    const content = "See [docs](https://example.com/docs).";
+    const first = vi.fn(() => true);
+    const second = vi.fn(() => true);
     const { rerender } = render(
-      <MarkdownPreview className="first" content={content} />,
+      <MarkdownPreview content={content} linkRouting={{ onOpenLink: first }} />,
     );
-    const link = screen.getByRole("link", { name: "preview" });
 
-    rerender(<MarkdownPreview className="second" content={content} />);
+    rerender(
+      <MarkdownPreview
+        content={content}
+        linkRouting={{ onOpenLink: second }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("link", { name: "docs" }));
 
-    expect(screen.getByRole("link", { name: "preview" })).toBe(link);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledTimes(1);
   });
 
-  it("renders inline LaTeX math with KaTeX", async () => {
+  it("renders single-dollar inline math with KaTeX", async () => {
     const { container } = render(
-      <MarkdownPreview content={"Mass-energy is $$E = mc^2$$ exactly."} />,
+      <MarkdownPreview content={"Energy is $E = mc^2$ and $x$, not $$y$$."} />,
     );
 
     await waitFor(() =>
-      expect(container.querySelector(".katex")).not.toBeNull(),
+      expect(container.querySelectorAll(".katex")).toHaveLength(3),
     );
     expect(container.querySelector(".katex-display")).toBeNull();
   });
 
-  it("leaves single-dollar spans as literal text", () => {
+  it.each([
+    ["Half is $1/2$ here.", "1/2"],
+    ["Grows as $2^n$ steps.", "2^n"],
+    ["Rate $0.5x$ overall.", "0.5x"],
+    ["Exactly $0.25$ of it.", "0.25"],
+  ])("renders digit-led math in %j", async (content, tex) => {
+    const { container } = render(<MarkdownPreview content={content} />);
+
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex")).toHaveLength(1),
+    );
+    expect(container.querySelector("annotation")?.textContent).toBe(tex);
+  });
+
+  it("keeps a dollar amount literal beside single-dollar math", async () => {
     const { container } = render(
-      <MarkdownPreview
-        content={"It went from $5 to $10 last week, so $x$ stays literal."}
-      />,
+      <MarkdownPreview content={"It costs $5 and $\\alpha$ more."} />,
     );
 
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex")).toHaveLength(1),
+    );
+    expect(container.textContent).toContain("It costs $5 and ");
+  });
+
+  it.each([false, true])(
+    "preserves code spans after currency with incrementalBlocks=%s",
+    (incrementalBlocks) => {
+      const content = [
+        'so chat text like "$5 to $10" was showing up as math (issue #511).',
+        "PR #512 fixed that by disabling single-`$` math (`singleDollarTextMath: false` in `markdown-preview.tsx`).",
+        "As a result, `$x$` shows as raw TeX everywhere: in chat and in opened `.md` files, since both use the same `MarkdownPreview`. Only `$$…$$` renders.",
+      ].join(" ");
+      const { container } = render(
+        <MarkdownPreview
+          content={content}
+          incrementalBlocks={incrementalBlocks}
+        />,
+      );
+
+      expect(
+        Array.from(
+          container.querySelectorAll("code"),
+          (node) => node.textContent,
+        ),
+      ).toEqual([
+        "$",
+        "singleDollarTextMath: false",
+        "markdown-preview.tsx",
+        "$x$",
+        ".md",
+        "MarkdownPreview",
+        "$$…$$",
+      ]);
+      expect(container.textContent).toBe(content.replaceAll("`", ""));
+      expect(container.querySelector(".katex, .katex-error")).toBeNull();
+    },
+  );
+
+  it.each([
+    ["Pay $5 for `$x$`, then $y$.", "$x$"],
+    ["Pay $5 for ``a `$x$` sample``, then $y$.", "a `$x$` sample"],
+    ["Pay $5 for\n`$x$`, then $y$.", "$x$"],
+  ])("keeps code and math separate in %j", async (content, code) => {
+    const { container } = render(<MarkdownPreview content={content} />);
+
+    await waitFor(() =>
+      expect(container.querySelectorAll(".katex")).toHaveLength(1),
+    );
+    expect(container.querySelector("code")?.textContent).toBe(code);
+    expect(container.querySelector("annotation")?.textContent).toBe("y");
+    expect(container.textContent).toContain("Pay $5 for");
+    expect(container.querySelector(".katex-error")).toBeNull();
+  });
+
+  it.each([
+    ["It went from $5 to $10 last week.", "$5 to $10"],
+    ["Pay $5, then $10.", "$5, then $10"],
+    ["Between $20,000 and $30,000 a year.", "$20,000 and $30,000"],
+    ["A $5/$10 split.", "$5/$10"],
+    [
+      "About $0.04 of calls, at 327,000 of 500,000 µ$ today.",
+      "$0.04 of calls, at 327,000 of 500,000 µ$ today",
+    ],
+    ["Costs $5; limit is 10 µ$ today.", "$5; limit is 10 µ$"],
+    ["Up to $1,200.50! Then x$ more.", "$1,200.50! Then x$"],
+    ["Spaced $ x $ stays literal.", "$ x $"],
+    ["Inline `$x$` code stays literal.", "$x$"],
+  ])("leaves %j as literal text", (content, literal) => {
+    const { container } = render(<MarkdownPreview content={content} />);
+
     expect(container.querySelector(".katex")).toBeNull();
-    expect(container.textContent).toContain("$5 to $10");
-    expect(container.textContent).toContain("$x$");
+    expect(container.textContent).toContain(literal);
   });
 
   it("leaves escaped dollar amounts as literal text", () => {
@@ -697,5 +1258,57 @@ describe("MarkdownPreview", () => {
     expect(
       container.querySelector('a[href="https://example.com"]')?.textContent,
     ).toBe("This should remain a link");
+  });
+});
+
+describe("application links", () => {
+  it.each([false, true])(
+    "preserves explicit links without launching during rendering (HTML: %s)",
+    async (allowHtml) => {
+      const openApplicationUrl = vi.fn(async () => {});
+      vi.stubGlobal("bbDesktop", { openApplicationUrl });
+      const url = "reflect://note/Project%20X?tag=a%2Fb";
+      render(
+        <MarkdownPreview
+          allowHtml={allowHtml}
+          content={`[Review note](${url}) <kbd>Enter</kbd> [Linear](linear://issue/ABC-123) [Things](things:///show?id=123) ![image](linear://issue/image)`}
+        />,
+      );
+      const link = await screen.findByRole("link", { name: "Review note" });
+      expect(link.getAttribute("href")).toBe(url);
+      expect(openApplicationUrl).not.toHaveBeenCalled();
+      fireEvent.click(link);
+      resolveApplicationUrlConfirmation("open");
+      await waitFor(() => expect(openApplicationUrl).toHaveBeenCalledWith(url));
+      fireEvent(
+        screen.getByRole("link", { name: "Linear" }),
+        new MouseEvent("auxclick", { bubbles: true, button: 1 }),
+      );
+      resolveApplicationUrlConfirmation("open");
+      await waitFor(() =>
+        expect(openApplicationUrl).toHaveBeenCalledWith(
+          "linear://issue/ABC-123",
+        ),
+      );
+      expect(document.querySelector('img[src^="linear:"]')).toBeNull();
+    },
+  );
+
+  it("asks on every click in the browser and cancels without launching", async () => {
+    render(
+      <>
+        <MarkdownPreview content="[Review note](reflect://note/Project%20X)" />
+        <ApplicationUrlDialog />
+      </>,
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "Review note" }));
+    await screen.findByRole("dialog");
+    expect(screen.getByText("reflect://note/Project%20X")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("link", { name: "Review note" }));
+    await screen.findByRole("dialog");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   });
 });

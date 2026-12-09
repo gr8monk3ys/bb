@@ -18,7 +18,10 @@ const saveDraft: ComposerSendMenuItem = {
       return;
     }
     try {
-      await composer.submit({ experimental_data: { kind: "draft" } });
+      await composer.submit({
+        experimental_mode: "queue-if-active",
+        experimental_data: { kind: "draft" },
+      });
       toast.success("Draft saved");
     } catch (error: unknown) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -29,7 +32,7 @@ const saveDraft: ComposerSendMenuItem = {
 export default definePluginApp((app) => {
   app.composer.customize({
     id: "drafts",
-    scopes: ["thread", "new-thread"],
+    scopes: ["thread", "new-thread", "threads"],
     sendMenu: [saveDraft],
   });
 });

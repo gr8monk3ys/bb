@@ -47,6 +47,9 @@ function toOptionDescriptors(
     ...(option.description === undefined
       ? {}
       : { description: option.description }),
+    ...(option.experimental_icon === undefined
+      ? {}
+      : { icon: option.experimental_icon }),
   }));
 }
 
@@ -89,15 +92,33 @@ function projectExtensionKinds(
   return kinds;
 }
 
+interface DeclaredProviderModel {
+  id: string;
+  displayName: string;
+  description: string;
+  supportedReasoningEfforts: readonly {
+    reasoningEffort: string;
+    description: string;
+  }[];
+  defaultReasoningEffort: string;
+  isDefault: boolean;
+}
+
 export function projectFallbackModels(
   declaration: PluginProviderDeclaration,
 ): AvailableModel[] {
-  const fallback = declaration.models?.fallback ?? [];
-  return fallback.map((model) => ({
+  return projectDeclaredModels(declaration.models?.fallback ?? []);
+}
+
+export function projectDeclaredModels(
+  declared: readonly DeclaredProviderModel[],
+): AvailableModel[] {
+  return declared.map((model) => ({
     id: model.id,
     model: model.id,
     displayName: model.displayName,
     description: model.description,
+    reasoningDiscovery: "known",
     supportedReasoningEfforts: model.supportedReasoningEfforts.map(
       (effort) => ({
         reasoningEffort: effort.reasoningEffort,
@@ -123,7 +144,10 @@ export function buildPluginProviderRegistration(args: {
   declaration: NormalizedPluginProviderDeclaration;
   iconHash: string | null;
   readSettings: () => PluginProviderOptionsContext["settings"];
-}): Omit<ProviderRegistration, "pluginId" | "iconNames"> {
+}): Omit<
+  ProviderRegistration,
+  "pluginId" | "iconNames" | "reportBridgeFailure"
+> {
   const { declaration } = args;
   const { capabilities } = declaration;
   const {
@@ -162,6 +186,9 @@ export function buildPluginProviderRegistration(args: {
     displayName: declaration.displayName,
     ...(declaration.family === undefined ? {} : { family: declaration.family }),
     available: args.available,
+    ...(declaration.experimental_placement === "server"
+      ? { placement: "server" as const }
+      : {}),
     maintenance: { ...declaration.maintenance },
     logoUrl:
       declaration.icon !== undefined &&
@@ -186,6 +213,7 @@ export function buildPluginProviderRegistration(args: {
     },
     composerActions,
     completedTurnDisplay: declaration.completedTurnDisplay,
+    activeTurnDisplay: declaration.experimental_activeTurnDisplay,
     ...(strings === undefined
       ? {}
       : {
@@ -218,9 +246,12 @@ export function buildPluginProviderRegistration(args: {
   return {
     info,
     serverCapabilities,
+    guidedSignIn: declaration.internal_DO_NOT_USE_guidedSignIn,
     bridgeOptions: declaration.experimental_bridgeOptions ?? {},
     extensionKinds: declaration.extensionKinds ?? {},
     visibility: declaration.experimental_visibility ?? "always",
+    placement: declaration.experimental_placement,
+    serverBridge: null,
     fallbackModels: projectFallbackModels(declaration),
     envPassthrough: declaration.env?.passthrough ?? [],
     nativeSkillRoots:

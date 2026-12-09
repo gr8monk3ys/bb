@@ -37,9 +37,10 @@ it("reads auth.json from CODEX_HOME when configured", async () => {
   await writeApiKeyAuth(path.join(homeDir, ".codex"), "default-api-key");
   await writeApiKeyAuth(configuredCodexHome, "configured-api-key");
   vi.stubEnv("HOME", homeDir);
+  vi.stubEnv("USERPROFILE", homeDir);
   vi.stubEnv("CODEX_HOME", configuredCodexHome);
 
-  await expect(readCodexAuthCredentials()).resolves.toEqual({
+  await expect(readCodexAuthCredentials(process.env)).resolves.toEqual({
     type: "apiKey",
     apiKey: "configured-api-key",
   });
@@ -49,9 +50,10 @@ it("reports a missing auth.json as codex_auth_missing and an unparsable one as c
   const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), "bb-codex-home-"));
   tempDirs.push(homeDir);
   vi.stubEnv("HOME", homeDir);
+  vi.stubEnv("USERPROFILE", homeDir);
   vi.stubEnv("CODEX_HOME", "");
 
-  await expect(readCodexAuthCredentials()).rejects.toMatchObject({
+  await expect(readCodexAuthCredentials(process.env)).rejects.toMatchObject({
     code: "auth_required",
     detailCode: "codex_auth_missing",
   });
@@ -59,7 +61,7 @@ it("reports a missing auth.json as codex_auth_missing and an unparsable one as c
   const codexHome = path.join(homeDir, ".codex");
   await fs.mkdir(codexHome, { recursive: true });
   await fs.writeFile(path.join(codexHome, "auth.json"), "{not json");
-  await expect(readCodexAuthCredentials()).rejects.toMatchObject({
+  await expect(readCodexAuthCredentials(process.env)).rejects.toMatchObject({
     code: "auth_required",
     detailCode: "codex_auth_invalid",
   });
@@ -69,6 +71,7 @@ it("reads ChatGPT credentials with the account id from the access token claims",
   const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), "bb-codex-home-"));
   tempDirs.push(homeDir);
   vi.stubEnv("HOME", homeDir);
+  vi.stubEnv("USERPROFILE", homeDir);
   vi.stubEnv("CODEX_HOME", "");
   const base64UrlJson = (value: object) =>
     Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -78,6 +81,7 @@ it("reads ChatGPT credentials with the account id from the access token claims",
     "https://api.openai.com/auth": {
       chatgpt_account_id: "account-123",
       chatgpt_account_is_fedramp: true,
+      chatgpt_plan_type: "pro",
     },
   })}.sig`;
   const codexHome = path.join(homeDir, ".codex");
@@ -90,11 +94,12 @@ it("reads ChatGPT credentials with the account id from the access token claims",
     }),
   );
 
-  await expect(readCodexAuthCredentials()).resolves.toEqual({
+  await expect(readCodexAuthCredentials(process.env)).resolves.toEqual({
     type: "chatgpt",
     accessToken,
     accountId: "account-123",
     accountEmail: "codex@example.com",
+    planType: "pro",
     expired: false,
     isFedrampAccount: true,
   });

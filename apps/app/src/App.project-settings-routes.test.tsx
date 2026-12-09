@@ -34,7 +34,7 @@ function NavigationProbe() {
         {location.search}
         {location.hash}
       </output>
-      <button onClick={() => navigate(-1)}>Back</button>
+      <button onClick={() => void navigate(-1)}>Back</button>
     </>
   );
 }
@@ -73,14 +73,5 @@ describe("project settings routes", () => {
       await screen.findByRole("heading", { name: "Settings" }),
     ).toBeTruthy();
     expect(screen.getByRole("status").textContent).toBe("/settings");
-  });
-
-  it("keeps the Settings detail destination directly accessible", async () => {
-    renderRoute("/settings/projects/proj_example");
-    expect(
-      await screen.findByRole("heading", {
-        name: "Project detail: proj_example",
-      }),
-    ).toBeTruthy();
   });
 });

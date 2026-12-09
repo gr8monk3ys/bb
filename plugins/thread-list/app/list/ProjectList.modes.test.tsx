@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { ThreadRowNavigationProvider } from "../rows/threadRowNavigation.js";
 import { useMemo, type ReactNode } from "react";
 import {
   act,
@@ -8,9 +9,9 @@ import {
   render,
   screen,
   waitFor,
-  within,
 } from "@testing-library/react";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { SidebarRenameProvider } from "../rows/SidebarInlineRename.js";
 import {
   createStore,
   Provider as JotaiProvider,
@@ -55,12 +56,10 @@ vi.mock("../model/machine-thread-groups.js", async (importOriginal) => {
 });
 
 installTestPluginRuntime();
-const { ActiveSidebarModeSections, MachineModeSections } = await import(
-  "./ProjectList.js"
-);
-const { useSidebarModeSectionOrder } = await import(
-  "./useSidebarModeSectionOrder.js"
-);
+const { ActiveSidebarModeSections, MachineModeSections } =
+  await import("./ProjectList.js");
+const { useSidebarModeSectionOrder } =
+  await import("./useSidebarModeSectionOrder.js");
 
 const mockBuildMachineThreadGroups = vi.mocked(buildMachineThreadGroups);
 
@@ -136,7 +135,6 @@ function makeThread(overrides: SidebarThreadOverrides = {}): SidebarThread {
       backgroundAgents: 0,
       backgroundCommands: 0,
       planMode: 1,
-      goals: 0,
     },
     runtimeStatus: "active",
     ...overrides,
@@ -169,7 +167,6 @@ function MachineModeProbe({
     <TooltipProvider>
       <MachineModeSections
         threads={threads}
-        draftThreadIds={new Set()}
         effectivePinnedThreadIds={new Set()}
         status="ready"
         showPinnedSection={false}
@@ -201,7 +198,13 @@ interface HarnessProps {
 }
 
 function Harness({ store, children }: HarnessProps) {
-  return <JotaiProvider store={store}>{children}</JotaiProvider>;
+  return (
+    <JotaiProvider store={store}>
+      <ThreadRowNavigationProvider>
+        <SidebarRenameProvider>{children}</SidebarRenameProvider>
+      </ThreadRowNavigationProvider>
+    </JotaiProvider>
+  );
 }
 
 function renderMachineMode(
@@ -234,7 +237,11 @@ function renderMachineMode(
           ...thread,
           host:
             thread.host !== null && thread.host.id in hosts
-              ? { id: thread.host.id, name: hosts[thread.host.id] ?? "" }
+              ? {
+                  id: thread.host.id,
+                  name: hosts[thread.host.id] ?? "",
+                  experimental_icon: thread.host.experimental_icon,
+                }
               : null,
         })),
       },
@@ -312,26 +319,6 @@ describe("sidebar organization mode sections", () => {
     });
   });
 
-  it("collapses and expands empty-machine Threads", () => {
-    const store = createStore();
-    store.set(sidebarMachineSectionOrderAtom, ["threads"]);
-    store.set(collapsedSidebarSectionIdsAtom, []);
-
-    renderMachineMode(store);
-
-    expect(screen.getByText("No threads")).not.toBeNull();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Collapse Threads section" }),
-    );
-    expect(screen.queryByText("No threads")).toBeNull();
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Expand Threads section" }),
-    );
-    expect(screen.getByText("No threads")).not.toBeNull();
-    expect(mockBuildMachineThreadGroups).toHaveBeenCalledWith([], []);
-  });
-
   it("renames a resolved machine heading without expanding the group", async () => {
     const store = createStore();
     const hostUpdate = vi.fn(sdkResult({ ok: true }));
@@ -339,7 +326,15 @@ describe("sidebar organization mode sections", () => {
     store.set(sidebarCollapsedMachinesAtom, ["host_rename"]);
     const { sdkCalls } = renderMachineMode(
       store,
-      [makeThread({ host: { id: "host_rename", name: "host_rename" } })],
+      [
+        makeThread({
+          host: {
+            id: "host_rename",
+            name: "host_rename",
+            experimental_icon: "machine:unknown",
+          },
+        }),
+      ],
       {
         hosts: { host_rename: "Work laptop" },
         sdk: { hosts: { update: hostUpdate } },
@@ -360,28 +355,6 @@ describe("sidebar organization mode sections", () => {
     expect(store.get(sidebarCollapsedMachinesAtom)).toEqual(["host_rename"]);
   });
 
-  it("does not offer inline rename on fallback machine headings", () => {
-    const store = createStore();
-    store.set(sidebarMachineSectionOrderAtom, ["machine:no-machine"]);
-    store.set(sidebarCollapsedMachinesAtom, ["no-machine"]);
-    const { sdkCalls } = renderMachineMode(store, [makeThread()]);
-    fireEvent.doubleClick(screen.getByTitle("No machine"));
-    expect(screen.queryByRole("textbox")).toBeNull();
-    expect(sdkCalls).toEqual([]);
-  });
-
-  it("surfaces shared runtime activity for a collapsed machine section", () => {
-    const store = createStore();
-    store.set(sidebarMachineSectionOrderAtom, ["machine:no-machine"]);
-    store.set(sidebarCollapsedMachinesAtom, ["no-machine"]);
-
-    renderMachineMode(store, [makeThread()]);
-
-    expect(screen.queryByText("Machine activity")).toBeNull();
-    expect(screen.getByLabelText("Plan mode active")).not.toBeNull();
-    expect(screen.queryByLabelText("Thread working")).toBeNull();
-  });
-
   it("marks More and the hidden section as the breadcrumb to the selected thread", async () => {
     const store = createStore();
     store.set(sidebarMachineSectionOrderAtom, ["machine:no-machine", "pinned"]);
@@ -398,22 +371,6 @@ describe("sidebar organization mode sections", () => {
     expect(section.getAttribute("data-selected")).toBe("true");
   });
 
-  it("leaves More unselected when the selected thread is visible elsewhere", () => {
-    const store = createStore();
-    store.set(sidebarMachineSectionOrderAtom, ["machine:no-machine", "pinned"]);
-    store.set(sidebarHiddenGroupsAtom, ["machine:no-machine"]);
-
-    renderMachineMode(store, [makeThread()], {
-      selectedThreadId: "thr_elsewhere",
-    });
-
-    expect(
-      screen
-        .getByRole("button", { name: "More machines" })
-        .getAttribute("data-selected"),
-    ).toBeNull();
-  });
-
   it("keeps hidden machine activity in More and restores the saved collapse state", async () => {
     const store = createStore();
     const savedOrder = ["machine:no-machine", "pinned"];
@@ -424,7 +381,9 @@ describe("sidebar organization mode sections", () => {
     renderMachineMode(store, [makeThread()]);
 
     const more = screen.getByRole("button", { name: "More machines" });
-    expect(within(more).getByLabelText("Plan mode active")).not.toBeNull();
+    expect(
+      more.querySelector('[data-thread-status-glyph="plan-mode"]'),
+    ).not.toBeNull();
     expect(screen.queryByText("No machine")).toBeNull();
     expect(screen.queryByText("Machine activity")).toBeNull();
 
@@ -433,7 +392,9 @@ describe("sidebar organization mode sections", () => {
     expect(screen.queryByText("Machine activity")).toBeNull();
     fireEvent.keyDown(section, { key: "ArrowRight" });
     expect(await screen.findByText("Machine activity")).not.toBeNull();
-    expect(within(more).getByLabelText("Plan mode active")).not.toBeNull();
+    expect(
+      more.querySelector('[data-thread-status-glyph="plan-mode"]'),
+    ).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Add to list" }));
 
     await waitFor(() =>

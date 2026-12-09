@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
-import { createConnection, migrate, type DbConnection } from "@bb/db";
+import { type DbConnection } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import { encodeClientTurnRequestIdNumber } from "@bb/domain";
 import type { Logger } from "@bb/logger";
 import { RESERVED_AGENT_TOOL_NAMES } from "@get-bb/plugin-sdk/internal/host-policy";
@@ -66,8 +67,7 @@ describe("bb.agents.registerTool", () => {
   let service: PluginService;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-tools-test-"));
     service = createPluginService({
       aiServices: createAiServiceRegistry(),
@@ -75,6 +75,8 @@ describe("bb.agents.registerTool", () => {
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -193,6 +195,48 @@ describe("bb.agents.registerTool", () => {
       contentItems: [{ type: "inputText", text: "beta result" }],
     });
     expect(service.findAgentTool("missing_tool")).toBeUndefined();
+  });
+
+  it("carries experimental_alwaysListed to the tool and rejects a non-boolean", async () => {
+    const rootDir = await writePlugin(workDir, {
+      name: "bb-plugin-listed",
+      serverSource: "export default function plugin() {}",
+    });
+    await service.installPath(rootDir);
+    const api = service.getApi("listed")!;
+    api.agents.registerTool({
+      name: "must_see",
+      description: "Always listed",
+      experimental_alwaysListed: true,
+      parameters: { type: "object" },
+      execute: () => "ok",
+    });
+    api.agents.registerTool({
+      name: "may_defer",
+      description: "Deferrable",
+      parameters: { type: "object" },
+      execute: () => "ok",
+    });
+    expect(() =>
+      api.agents.registerTool({
+        name: "bad_flag",
+        description: "Bad flag",
+        experimental_alwaysListed: "yes" as unknown as boolean,
+        parameters: { type: "object" },
+        execute: () => "ok",
+      }),
+    ).toThrow('tool "bad_flag" experimental_alwaysListed must be a boolean');
+    expect(
+      service
+        .listAgentTools()
+        .map((entry) => [entry.tool.name, entry.tool.alwaysListed]),
+    ).toEqual([
+      ["must_see", true],
+      ["may_defer", undefined],
+    ]);
+    expect(service.listAgentTools()[1]?.tool).not.toHaveProperty(
+      "alwaysListed",
+    );
   });
 
   it("zod parameters: converted to JSON schema, validated per call, bad input is not a plugin error", async () => {
@@ -502,6 +546,56 @@ describe("bb.agents.registerTool", () => {
     );
   });
 
+  it("runs a version-1 environment provider and reports every registration problem", async () => {
+    const first = await writePlugin(workDir, {
+      name: "bb-plugin-tool-owner",
+      serverSource: `
+        export default function plugin(bb: any) {
+          bb.agents.registerTool({
+            name: "shared_tool",
+            description: "First owner",
+            parameters: { type: "object" },
+            execute: () => "from tool-owner",
+          });
+        }
+      `,
+    });
+    const second = await writePlugin(workDir, {
+      name: "bb-plugin-legacy-env",
+      serverSource: `
+        export default function plugin(bb: any) {
+          bb.experimental_environments.register({
+            id: "legacy-env",
+            displayName: "Legacy",
+            description: "Create a workspace the version-1 way.",
+            icon: "Folder",
+            create: async () => ({ status: "failed", message: "waiting" }), remove: async () => ({ status: "removed" }),
+          });
+          bb.agents.registerTool({
+            name: "shared_tool",
+            description: "Second owner",
+            parameters: { type: "object" },
+            execute: () => "from legacy-env",
+          });
+        }
+      `,
+    });
+    await service.installPath(first);
+    const entry = await service.installPath(second);
+
+    expect(entry.status).toBe("running");
+    expect(entry.statusDetail).toContain(
+      'environment provider "legacy-env" uses the version-1 provider API',
+    );
+    expect(entry.statusDetail).toContain(
+      'tool "shared_tool" is already registered by plugin "tool-owner"',
+    );
+    expect(
+      service.environmentProviders.getEnvironmentProvider("legacy-env")
+        ?.provider.apiVersion,
+    ).toBe(1);
+  });
+
   it("rejects the reserved built-in tool name at registration", async () => {
     expect(RESERVED_AGENT_TOOL_NAMES).toContain(
       UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
@@ -569,8 +663,7 @@ describe("bb.agents.contributeInstructions", () => {
   let service: PluginService;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-instr-test-"));
     service = createPluginService({
       aiServices: createAiServiceRegistry(),
@@ -578,6 +671,8 @@ describe("bb.agents.contributeInstructions", () => {
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },

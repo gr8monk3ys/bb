@@ -55,35 +55,61 @@ describe("app.commands.register", () => {
     }
   });
 
-  it.each(entryPoints)(
-    "preserves callbacks through the %s entry point",
-    (entryPoint) => {
-      const run = vi.fn();
-      const isAvailable = vi.fn(() => true);
-      const collected = collectPluginAppRegistrations({
+  it("accepts a bare-key default only under the plugin page key scope", () => {
+    const collect = (
+      registration: Pick<
+        PluginCommandRegistration,
+        "defaultShortcut" | "experimental_keyScope"
+      >,
+    ) =>
+      collectPluginAppRegistrations({
         __bbPluginApp: true,
         setup(app) {
-          register(app, entryPoint, {
-            id: "open-issue",
-            title: "Open issue",
-            run,
-            isAvailable,
+          app.commands.register({
+            id: "new-task",
+            title: "New task",
+            ...registration,
+            run() {},
           });
         },
-      });
-      const context = {
-        threadId: "thread-1",
-        projectId: "project-1",
-        openPanel: vi.fn(() => true),
-      };
-      const command = collected.commandPaletteActions[0]!;
-      expect(command.isAvailable?.(context)).toBe(true);
-      command.run(context);
-      expect(isAvailable).toHaveBeenCalledWith(context);
-      expect(run).toHaveBeenCalledWith(context);
-      expect(collected.commandPaletteActions).toHaveLength(1);
-    },
-  );
+      }).commandPaletteActions[0];
+    expect(
+      collect({
+        defaultShortcut: { key: "c" },
+        experimental_keyScope: "pluginPage",
+      }),
+    ).toMatchObject({
+      defaultShortcut: { key: "c", mod: false, alt: false, shift: false },
+      experimental_keyScope: "pluginPage",
+    });
+    expect(
+      collect({
+        defaultShortcut: { key: "c", shift: true },
+        experimental_keyScope: "pluginPage",
+      })?.defaultShortcut,
+    ).toMatchObject({ key: "c", shift: true });
+    expect(
+      collect({ defaultShortcut: { key: "k", mod: true } }),
+    ).not.toHaveProperty("experimental_keyScope");
+    expect(() => collect({ defaultShortcut: { key: "c" } })).toThrow(
+      /experimental_keyScope: "pluginPage"/,
+    );
+    expect(() =>
+      collect({ defaultShortcut: { key: "c", shift: true } }),
+    ).toThrow(/experimental_keyScope/);
+    expect(() =>
+      collect({
+        defaultShortcut: { key: "Shift" },
+        experimental_keyScope: "pluginPage",
+      }),
+    ).toThrow();
+    expect(() =>
+      collect({
+        defaultShortcut: { key: "c" },
+        experimental_keyScope: "app" as "pluginPage",
+      }),
+    ).toThrow(/experimental_keyScope/);
+  });
 
   it.each(
     entryPoints.flatMap((first) =>
@@ -104,6 +130,97 @@ describe("app.commands.register", () => {
         },
       }),
     ).toThrow(/duplicate/i);
+  });
+
+  it("collects composer commands in the shared command namespace", () => {
+    const run = vi.fn();
+    const collected = collectPluginAppRegistrations({
+      __bbPluginApp: true,
+      setup(app) {
+        app.composer.experimental_registerCommand({
+          id: "search",
+          title: "Search prompts",
+          defaultShortcut: { key: "r", control: true },
+          run,
+        });
+      },
+    });
+    expect(collected.commandPaletteActions).toEqual([
+      {
+        target: "composer",
+        id: "search",
+        title: "Search prompts",
+        defaultShortcut: {
+          key: "r",
+          mod: false,
+          meta: false,
+          control: true,
+          alt: false,
+          shift: false,
+        },
+        run,
+      },
+    ]);
+    expect(() =>
+      collectPluginAppRegistrations({
+        __bbPluginApp: true,
+        setup(app) {
+          app.commands.register({ id: "search", title: "Search", run() {} });
+          app.composer.experimental_registerCommand({
+            id: "search",
+            title: "Search prompts",
+            run() {},
+          });
+        },
+      }),
+    ).toThrow(/duplicate/i);
+  });
+
+  it("keeps a composer command's scopes and isAvailable and rejects invalid ones", () => {
+    const isAvailable = vi.fn(() => true);
+    const run = vi.fn();
+    const collected = collectPluginAppRegistrations({
+      __bbPluginApp: true,
+      setup(app) {
+        app.composer.experimental_registerCommand({
+          id: "toggle",
+          title: "Toggle widget",
+          scopes: ["thread", "queued-message"],
+          isAvailable,
+          run,
+        });
+      },
+    });
+    expect(collected.commandPaletteActions).toEqual([
+      {
+        target: "composer",
+        id: "toggle",
+        title: "Toggle widget",
+        defaultShortcut: null,
+        scopes: ["thread", "queued-message"],
+        isAvailable,
+        run,
+      },
+    ]);
+    for (const invalid of [
+      { scopes: ["side-panel"] },
+      { scopes: "thread" },
+      { isAvailable: true },
+    ]) {
+      expect(() =>
+        collectPluginAppRegistrations({
+          __bbPluginApp: true,
+          setup(app) {
+            app.composer.experimental_registerCommand({
+              id: "toggle",
+              title: "Toggle widget",
+              run,
+              ...(invalid as object),
+            });
+          },
+        }),
+      ).toThrow(/composer\.experimental_registerCommand/);
+    }
   });
 
   it.each(entryPoints)(

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -17,7 +17,47 @@ import {
   listActionsCaches,
 } from "../../../scripts/lib/actions-cache.mjs";
 
-it("uses a real frozen install with isolated caches after a timed-out restore, while preserving successful restores", () => {
+it("rejects a missing lockfile snapshot before starting CI jobs", ({
+  skip,
+}) => {
+  skip(process.platform === "win32", "the preflight runs on Linux");
+  const root = mkdtempSync(join(tmpdir(), "bb-ci-broken-lockfile-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(
+    join(root, "package.json"),
+    JSON.stringify({ name: "fixture", dependencies: { "is-number": "7.0.0" } }),
+  );
+  writeFileSync(
+    join(root, "pnpm-lock.yaml"),
+    "lockfileVersion: '9.0'\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\nimporters:\n  .:\n    dependencies:\n      is-number:\n        specifier: 7.0.0\n        version: 7.0.0\npackages: {}\nsnapshots: {}\n",
+  );
+  const result = spawnSync(
+    "bash",
+    [
+      fileURLToPath(
+        new URL(
+          "../../../.github/actions/setup-workspace/install-dependencies.sh",
+          import.meta.url,
+        ),
+      ),
+      "--ignore-scripts",
+      "--offline",
+    ],
+    { cwd: root, encoding: "utf8", timeout: 30_000 },
+  );
+  expect(result.status).toBe(1);
+  expect(result.stdout + result.stderr).toContain(
+    "ERR_PNPM_LOCKFILE_MISSING_DEPENDENCY",
+  );
+});
+
+it("isolates failed cache restores while preserving healthy caches through a real frozen install", ({
+  skip,
+}) => {
+  skip(
+    process.platform === "win32",
+    "this fixture invokes pnpm through its POSIX executable",
+  );
   const root = mkdtempSync(join(tmpdir(), "bb-ci-cache-fallback-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(
@@ -26,7 +66,7 @@ it("uses a real frozen install with isolated caches after a timed-out restore, w
   );
   const env = {
     ...process.env,
-    npm_config_store_dir: join(root, "store"),
+    pnpm_config_store_dir: join(root, "store"),
     GITHUB_STEP_SUMMARY: join(root, "summary.md"),
     GITHUB_ENV: join(root, "github-env"),
     RUNNER_TEMP: root,
@@ -59,12 +99,20 @@ it("uses a real frozen install with isolated caches after a timed-out restore, w
   );
   execFileSync("bash", [script], {
     ...options,
-    env: { ...env, CACHE_RESTORE_OUTCOME: "success" },
+    env: {
+      ...env,
+      PNPM_CACHE_RESTORE_OUTCOME: "success",
+      TURBO_CACHE_RESTORE_OUTCOME: "success",
+    },
   });
   expect(sentinels.map(existsSync)).toEqual([true, true]);
   execFileSync("bash", [script], {
     ...options,
-    env: { ...env, CACHE_RESTORE_OUTCOME: "failure" },
+    env: {
+      ...env,
+      PNPM_CACHE_RESTORE_OUTCOME: "failure",
+      TURBO_CACHE_RESTORE_OUTCOME: "success",
+    },
   });
   expect(sentinels.map(existsSync)).toEqual([true, true]);
   const fallback = Object.fromEntries(
@@ -76,24 +124,37 @@ it("uses a real frozen install with isolated caches after a timed-out restore, w
         return [line.slice(0, separator), line.slice(separator + 1)];
       }),
   );
-  expect(fallback.npm_config_store_dir).not.toBe(env.npm_config_store_dir);
-  expect(fallback.TURBO_CACHE_DIR).not.toBe(join(root, ".turbo/cache"));
-  expect(fallback.npm_config_store_dir).toMatch(
-    /bb-cache-fallback[^/]*\/pnpm$/,
-  );
-  expect(fallback.TURBO_CACHE_DIR).toMatch(/bb-cache-fallback[^/]*\/turbo$/);
+  expect(fallback.pnpm_config_store_dir).not.toBe(env.pnpm_config_store_dir);
+  expect(fallback.TURBO_CACHE_DIR).toBeUndefined();
+  expect(existsSync(fallback.pnpm_config_store_dir)).toBe(true);
   const nextStore = execFileSync("pnpm", ["store", "path", "--silent"], {
     ...options,
     env: { ...env, ...fallback },
   }).trim();
-  expect(nextStore.startsWith(fallback.npm_config_store_dir)).toBe(true);
+  expect(nextStore.startsWith(fallback.pnpm_config_store_dir)).toBe(true);
+  execFileSync("bash", [script], {
+    ...options,
+    env: {
+      ...env,
+      PNPM_CACHE_RESTORE_OUTCOME: "success",
+      TURBO_CACHE_RESTORE_OUTCOME: "failure",
+    },
+  });
+  expect(sentinels.map(existsSync)).toEqual([true, false]);
+  expect(
+    execFileSync("pnpm", ["store", "path", "--silent"], options).trim(),
+  ).toBe(store);
 }, 30_000);
 
 it("checks both sides of plugin renames and falls back to full coverage for shared or unavailable changes", () => {
   const root = mkdtempSync(join(tmpdir(), "bb-ci-selection-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const git = (...args) =>
-    execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+    execFileSync("git", args, {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 30_000,
+    }).trim();
   const write = (path, value) => {
     mkdirSync(join(root, path, ".."), { recursive: true });
     writeFileSync(join(root, path), value);
@@ -123,7 +184,61 @@ it("checks both sides of plugin renames and falls back to full coverage for shar
   expect(affectedPluginForks(root, base, plugins)).toEqual(plugins);
   expect(affectedPluginForks(root, "0".repeat(40), plugins)).toEqual(plugins);
   expect(affectedPluginForks(root, undefined, plugins)).toEqual(plugins);
-});
+}, 30_000);
+
+it("partitions fork checks without losing plugins and rejects invalid shards", () => {
+  const script = fileURLToPath(
+    new URL("../../../scripts/check-plugin-forks.mjs", import.meta.url),
+  );
+  const list = (...args) =>
+    JSON.parse(
+      execFileSync(process.execPath, [script, "--list", ...args], {
+        encoding: "utf8",
+      }),
+    );
+  const plugins = list();
+  for (const count of [1, 2, 3, plugins.length + 1]) {
+    const shards = Array.from({ length: count }, (_, index) =>
+      list(`--shard=${index + 1}/${count}`),
+    );
+    const combined = shards.flat();
+    expect(combined.toSorted()).toEqual(plugins.toSorted());
+    expect(new Set(combined).size).toBe(combined.length);
+    expect(
+      Math.max(...shards.map((shard) => shard.length)) -
+        Math.min(...shards.map((shard) => shard.length)),
+    ).toBeLessThanOrEqual(1);
+  }
+  const selected = plugins.slice(0, 2);
+  expect(list(...selected, "--shard=1/3")).toEqual([selected[0]]);
+  expect(list(...selected, "--shard=2/3")).toEqual([selected[1]]);
+  expect(list(...selected, "--shard=3/3")).toEqual([]);
+  for (const shard of [
+    "0/3",
+    "4/3",
+    "1/0",
+    "1.5/3",
+    "1/3junk",
+    "1/9007199254740992",
+  ]) {
+    const result = spawnSync(
+      process.execPath,
+      [script, "--list", `--shard=${shard}`],
+      { encoding: "utf8" },
+    );
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("--shard requires an index/count");
+  }
+  const invalidPlugin = spawnSync(
+    process.execPath,
+    [script, "--list", "plugins/not-forkable", "--shard=2/3"],
+    { encoding: "utf8" },
+  );
+  expect(invalidPlugin.status).not.toBe(0);
+  expect(invalidPlugin.stderr).toContain(
+    "is not listed in scripts/forkable-plugins.json",
+  );
+}, 30_000);
 
 it("retires only old unused pnpm caches while protecting current, recent, open-PR, and unrelated caches", () => {
   const now = Date.parse("2026-09-29T00:00:00Z");
@@ -192,4 +307,55 @@ it("reads every cache inventory page and refuses malformed inventories before pl
       actions_caches: [{ ...entries[0], last_accessed_at: "invalid" }],
     })),
   ).rejects.toThrow("Invalid Actions cache entry");
+});
+
+it("drops Turbo cache entries the job's run summaries do not name, and keeps everything when there is no summary", () => {
+  const root = mkdtempSync(join(tmpdir(), "bb-turbo-prune-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const cache = join(root, "cache");
+  const runs = join(root, "runs");
+  mkdirSync(cache);
+  mkdirSync(runs);
+  const writeEntry = (hash) => {
+    writeFileSync(join(cache, `${hash}.tar.zst`), "archive");
+    writeFileSync(join(cache, `${hash}-meta.json`), "{}");
+  };
+  const entryFiles = (hash) =>
+    [`${hash}.tar.zst`, `${hash}-meta.json`].map((name) =>
+      existsSync(join(cache, name)),
+    );
+  const prune = (...args) =>
+    execFileSync(
+      process.execPath,
+      [
+        fileURLToPath(
+          new URL("../../../scripts/prune-turbo-cache.mjs", import.meta.url),
+        ),
+        "--dir",
+        cache,
+        ...args,
+      ],
+      { encoding: "utf8" },
+    );
+  for (const hash of ["aaaa1111", "bbbb2222", "cccc3333"]) writeEntry(hash);
+
+  prune("--keep-run-summaries", runs);
+  expect(["aaaa1111", "bbbb2222", "cccc3333"].flatMap(entryFiles)).toEqual(
+    Array.from({ length: 6 }, () => true),
+  );
+
+  writeFileSync(
+    join(runs, "first.json"),
+    JSON.stringify({ tasks: [{ hash: "aaaa1111" }] }),
+  );
+  writeFileSync(
+    join(runs, "second.json"),
+    JSON.stringify({ tasks: [{ hash: "cccc3333" }, { hash: "dddd4444" }] }),
+  );
+  expect(prune("--keep-run-summaries", runs)).toContain(
+    "removed 1 entries this job did not use",
+  );
+  expect(entryFiles("aaaa1111")).toEqual([true, true]);
+  expect(entryFiles("bbbb2222")).toEqual([false, false]);
+  expect(entryFiles("cccc3333")).toEqual([true, true]);
 });

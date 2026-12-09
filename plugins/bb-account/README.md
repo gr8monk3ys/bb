@@ -33,7 +33,7 @@ survives restarts.
 `/api/connect/` are only for the connect plugin (the handler checks the rpc
 caller), and every other path is refused. A path may not contain `..`, `//`,
 a query, a fragment, or characters other than letters, digits, and `-._~/`;
-anything else throws. `timeoutMs` is an integer from 1000 to 15000 and
+anything else throws. `timeoutMs` is an integer from 1000 to 65000 and
 defaults to 15000. Request bodies are capped at 16 MB (room for a base64
 voice recording) and response bodies at 1 MB, redirects
 are returned rather than followed, and a non-JSON body comes back as `null`.
@@ -55,7 +55,7 @@ the three `bb-account.v1.*` methods.
   `rejected` when `GET /api/account/me` refuses the credential, and
   `adopted` once it is stored. It never revokes anything.
 - `connectCredential` returns `{credential: {baseUrl, serverUrl, serverId,
-credential} | null}`. Connect dials the tunnel with it and keeps its copy
+  credential} | null}`. Connect dials the tunnel with it and keeps its copy
   for older builds current.
 - `confirmRefusedCredential` (`{credential}`) is how connect reports that the
   gate refused the credential. If it is still the current one, bb account

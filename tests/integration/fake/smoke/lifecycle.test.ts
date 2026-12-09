@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   createReuseThread,
@@ -31,7 +32,7 @@ import {
   TURN_TIMEOUT_MS,
 } from "./shared.js";
 
-describe.sequential("fake provider smoke lifecycle integration", () => {
+describe("fake provider smoke lifecycle integration", () => {
   it("creates a project and unmanaged thread, then provisions the workspace", () =>
     withHarness(async (harness) => {
       const project = await createProjectFixture(harness, "Unmanaged Smoke");
@@ -85,7 +86,11 @@ describe.sequential("fake provider smoke lifecycle integration", () => {
           cwd: harness.repoDir,
         });
 
-        expect(worktreeList).toContain(`worktree ${resolvedWorktreePath}`);
+        const gitWorktreePath =
+          path.sep === "\\"
+            ? resolvedWorktreePath.replaceAll("\\", "/")
+            : resolvedWorktreePath;
+        expect(worktreeList).toContain(`worktree ${gitWorktreePath}`);
       },
     ));
 

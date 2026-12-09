@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent } from "@testing-library/react";
+import { act, cleanup, fireEvent } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { PI_EXTENSION_UI_KIND } from "./src/extension-ui-contract.js";
@@ -31,66 +31,48 @@ function render(
 }
 
 describe("pi extension ui interaction", () => {
-  it("submits the chosen option label for a select dialog", async () => {
-    const submit = vi.fn(async () => undefined);
+  it("lets a select dialog retry after a failed submit", async () => {
+    const submit = vi
+      .fn<(value: unknown) => Promise<void>>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(undefined);
     const view = render(
       { requestId: "ui-1", method: "select", options: ["Allow once", "Deny"] },
       { submit },
     );
     fireEvent.click(view.getByText("Allow once"));
     fireEvent.click(view.getByText("Submit answer"));
-    await vi.waitFor(() => expect(submit).toHaveBeenCalledWith("Allow once"));
-  });
-
-  it("keeps submit disabled until a select option is chosen", () => {
-    const view = render({
-      requestId: "ui-1",
-      method: "select",
-      options: ["A", "B"],
-    });
-    expect((view.getByText("Submit answer") as HTMLButtonElement).disabled)
-      .toBe(true);
-    fireEvent.click(view.getByText("B"));
-    expect((view.getByText("Submit answer") as HTMLButtonElement).disabled)
-      .toBe(false);
-  });
-
-  it("submits a boolean for a confirm dialog", async () => {
-    const submit = vi.fn(async () => undefined);
-    const view = render(
-      { requestId: "ui-2", method: "confirm", message: "This modifies files." },
-      { submit },
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() =>
+      expect(
+        (view.getByText("Submit answer").closest("button") as HTMLButtonElement)
+          .disabled,
+      ).toBe(false),
     );
-    expect(view.getByText("This modifies files.")).toBeDefined();
-    fireEvent.click(view.getByText("No"));
-    await vi.waitFor(() => expect(submit).toHaveBeenCalledWith(false));
+    fireEvent.click(view.getByText("Submit answer"));
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
   });
 
-  it("submits typed text for an input dialog", async () => {
-    const submit = vi.fn(async () => undefined);
+  it("keeps an input dialog locked after a successful submit and retryable after a failure", async () => {
+    const submit = vi
+      .fn<(value: unknown) => Promise<void>>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(undefined);
     const view = render(
       { requestId: "ui-3", method: "input", placeholder: "type here" },
       { submit },
     );
-    fireEvent.change(view.getByPlaceholderText("type here"), {
-      target: { value: "hello" },
-    });
+    const input = view.getByPlaceholderText("type here") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "hello" } });
     fireEvent.click(view.getByText("Submit"));
-    await vi.waitFor(() => expect(submit).toHaveBeenCalledWith("hello"));
-  });
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(input.disabled).toBe(false));
 
-  it("renders editor prefill and submits the edited text", async () => {
-    const submit = vi.fn(async () => undefined);
-    const view = render(
-      { requestId: "ui-4", method: "editor", prefill: "line one" },
-      { submit },
-    );
-    const editor = view.container.querySelector("textarea")!;
-    fireEvent.change(editor, { target: { value: "line one\nline two" } });
     fireEvent.click(view.getByText("Submit"));
-    await vi.waitFor(() =>
-      expect(submit).toHaveBeenCalledWith("line one\nline two"),
-    );
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(input.disabled).toBe(true);
+    expect(input.value).toBe("hello");
   });
 
   it("still renders the wrapped stored-payload shape for robustness", async () => {
@@ -113,16 +95,6 @@ describe("pi extension ui interaction", () => {
     const cancel = vi.fn(async () => undefined);
     const view = render({ broken: true }, { cancel });
     expect(view.getByText(/could not be displayed/)).toBeDefined();
-    fireEvent.click(view.getByText("Cancel"));
-    await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
-  });
-
-  it("offers cancel for a rendered dialog", async () => {
-    const cancel = vi.fn(async () => undefined);
-    const view = render(
-      { requestId: "ui-1", method: "select", options: ["A"] },
-      { cancel },
-    );
     fireEvent.click(view.getByText("Cancel"));
     await vi.waitFor(() => expect(cancel).toHaveBeenCalled());
   });

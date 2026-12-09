@@ -10,21 +10,34 @@
 
 import { Route as rootRouteImport } from "./routes/__root";
 import { Route as IndexRouteImport } from "./routes/index";
+import { Route as SlugRouteImport } from "./routes/$slug";
 import { Route as BlogRouteImport } from "./routes/blog";
+import { Route as BrandRouteImport } from "./routes/brand";
 import { Route as ChangelogRouteImport } from "./routes/changelog";
 import { Route as DashboardRouteImport } from "./routes/dashboard";
 import { Route as LinkRouteImport } from "./routes/link";
 import { Route as MarketplaceRouteImport } from "./routes/marketplace_";
+import { Route as PluginGuideRouteImport } from "./routes/plugin-guide";
 import { Route as PrivacyRouteImport } from "./routes/privacy";
 import { Route as RobotsDottxtRouteImport } from "./routes/robots[.]txt";
 import { Route as SitemapDotxmlRouteImport } from "./routes/sitemap[.]xml";
+import { Route as UninstallRouteImport } from "./routes/uninstall";
 import { Route as DotwellKnownAppleAppSiteAssociationRouteImport } from "./routes/[.]well-known.apple-app-site-association";
 import { Route as DotwellKnownAssetlinksDotjsonRouteImport } from "./routes/[.]well-known.assetlinks[.]json";
+import { Route as DotwellKnownOauthAuthorizationServerRouteImport } from "./routes/[.]well-known.oauth-authorization-server";
 import { Route as ApiSubscribeRouteImport } from "./routes/api.subscribe";
 import { Route as BlogSlugRouteImport } from "./routes/blog_.$slug";
+import { Route as CompareSlugRouteImport } from "./routes/compare.$slug";
+import { Route as DownloadIndexRouteImport } from "./routes/download.index";
 import { Route as DownloadLinuxRouteImport } from "./routes/download.linux";
 import { Route as DownloadMacosRouteImport } from "./routes/download.macos";
+import { Route as DownloadWindowsRouteImport } from "./routes/download.windows";
+import { Route as GuidesSlugRouteImport } from "./routes/guides.$slug";
 import { Route as MarketplacePluginIdRouteImport } from "./routes/marketplace_.$pluginId";
+import { Route as MarketplacePublishRouteImport } from "./routes/marketplace_.publish";
+import { Route as OauthAuthorizeRouteImport } from "./routes/oauth.authorize";
+import { Route as OauthRevokeRouteImport } from "./routes/oauth.revoke";
+import { Route as OauthTokenRouteImport } from "./routes/oauth.token";
 import { Route as ApiAccountMeRouteImport } from "./routes/api.account.me";
 import { Route as ApiAuthSplatRouteImport } from "./routes/api.auth.$";
 import { Route as ApiConnectMachineCodeRouteImport } from "./routes/api.connect.machine-code";
@@ -32,21 +45,35 @@ import { Route as ApiConnectMachineCodeLookupRouteImport } from "./routes/api.co
 import { Route as ApiConnectRedeemRouteImport } from "./routes/api.connect.redeem";
 import { Route as ApiConnectRedeemMachineRouteImport } from "./routes/api.connect.redeem-machine";
 import { Route as ApiConnectRevokeMachineRouteImport } from "./routes/api.connect.revoke-machine";
+import { Route as ApiMcpGrantsRouteImport } from "./routes/api.mcp.grants";
+import { Route as MarketplaceBuiltinPluginRouteImport } from "./routes/marketplace.builtin.$plugin";
 import { Route as MarketplaceOgPluginIdRouteImport } from "./routes/marketplace.og.$pluginId";
 import { Route as MarketplaceV1SplatRouteImport } from "./routes/marketplace.v1.$";
 import { Route as MarketplaceV2SplatRouteImport } from "./routes/marketplace.v2.$";
 import { Route as MarketplaceAuthorGithubRouteImport } from "./routes/marketplace_.author.$github";
 import { Route as ApiAccountLinkPollRouteImport } from "./routes/api.account.link.poll";
 import { Route as ApiAccountLinkStartRouteImport } from "./routes/api.account.link.start";
+import { Route as ApiMcpGrantsRevokeRouteImport } from "./routes/api.mcp.grants_.revoke";
+import { Route as MarketplaceIndexV1SplatRouteImport } from "./routes/marketplace.index.v1.$";
 
 const IndexRoute = IndexRouteImport.update({
   id: "/",
   path: "/",
   getParentRoute: () => rootRouteImport,
 } as any);
+const SlugRoute = SlugRouteImport.update({
+  id: "/$slug",
+  path: "/$slug",
+  getParentRoute: () => rootRouteImport,
+} as any);
 const BlogRoute = BlogRouteImport.update({
   id: "/blog",
   path: "/blog",
+  getParentRoute: () => rootRouteImport,
+} as any);
+const BrandRoute = BrandRouteImport.update({
+  id: "/brand",
+  path: "/brand",
   getParentRoute: () => rootRouteImport,
 } as any);
 const ChangelogRoute = ChangelogRouteImport.update({
@@ -69,6 +96,11 @@ const MarketplaceRoute = MarketplaceRouteImport.update({
   path: "/marketplace",
   getParentRoute: () => rootRouteImport,
 } as any);
+const PluginGuideRoute = PluginGuideRouteImport.update({
+  id: "/plugin-guide",
+  path: "/plugin-guide",
+  getParentRoute: () => rootRouteImport,
+} as any);
 const PrivacyRoute = PrivacyRouteImport.update({
   id: "/privacy",
   path: "/privacy",
@@ -84,6 +116,11 @@ const SitemapDotxmlRoute = SitemapDotxmlRouteImport.update({
   path: "/sitemap.xml",
   getParentRoute: () => rootRouteImport,
 } as any);
+const UninstallRoute = UninstallRouteImport.update({
+  id: "/uninstall",
+  path: "/uninstall",
+  getParentRoute: () => rootRouteImport,
+} as any);
 const DotwellKnownAppleAppSiteAssociationRoute =
   DotwellKnownAppleAppSiteAssociationRouteImport.update({
     id: "/.well-known/apple-app-site-association",
@@ -96,6 +133,12 @@ const DotwellKnownAssetlinksDotjsonRoute =
     path: "/.well-known/assetlinks.json",
     getParentRoute: () => rootRouteImport,
   } as any);
+const DotwellKnownOauthAuthorizationServerRoute =
+  DotwellKnownOauthAuthorizationServerRouteImport.update({
+    id: "/.well-known/oauth-authorization-server",
+    path: "/.well-known/oauth-authorization-server",
+    getParentRoute: () => rootRouteImport,
+  } as any);
 const ApiSubscribeRoute = ApiSubscribeRouteImport.update({
   id: "/api/subscribe",
   path: "/api/subscribe",
@@ -104,6 +147,16 @@ const ApiSubscribeRoute = ApiSubscribeRouteImport.update({
 const BlogSlugRoute = BlogSlugRouteImport.update({
   id: "/blog_/$slug",
   path: "/blog/$slug",
+  getParentRoute: () => rootRouteImport,
+} as any);
+const CompareSlugRoute = CompareSlugRouteImport.update({
+  id: "/compare/$slug",
+  path: "/compare/$slug",
+  getParentRoute: () => rootRouteImport,
+} as any);
+const DownloadIndexRoute = DownloadIndexRouteImport.update({
+  id: "/download/",
+  path: "/download/",
   getParentRoute: () => rootRouteImport,
 } as any);
 const DownloadLinuxRoute = DownloadLinuxRouteImport.update({
@@ -116,10 +169,40 @@ const DownloadMacosRoute = DownloadMacosRouteImport.update({
   path: "/download/macos",
   getParentRoute: () => rootRouteImport,
 } as any);
+const DownloadWindowsRoute = DownloadWindowsRouteImport.update({
+  id: "/download/windows",
+  path: "/download/windows",
+  getParentRoute: () => rootRouteImport,
+} as any);
+const GuidesSlugRoute = GuidesSlugRouteImport.update({
+  id: "/guides/$slug",
+  path: "/guides/$slug",
+  getParentRoute: () => rootRouteImport,
+} as any);
 const MarketplacePluginIdRoute = MarketplacePluginIdRouteImport.update({
   id: "/$pluginId",
   path: "/$pluginId",
   getParentRoute: () => MarketplaceRoute,
+} as any);
+const MarketplacePublishRoute = MarketplacePublishRouteImport.update({
+  id: "/publish",
+  path: "/publish",
+  getParentRoute: () => MarketplaceRoute,
+} as any);
+const OauthAuthorizeRoute = OauthAuthorizeRouteImport.update({
+  id: "/oauth/authorize",
+  path: "/oauth/authorize",
+  getParentRoute: () => rootRouteImport,
+} as any);
+const OauthRevokeRoute = OauthRevokeRouteImport.update({
+  id: "/oauth/revoke",
+  path: "/oauth/revoke",
+  getParentRoute: () => rootRouteImport,
+} as any);
+const OauthTokenRoute = OauthTokenRouteImport.update({
+  id: "/oauth/token",
+  path: "/oauth/token",
+  getParentRoute: () => rootRouteImport,
 } as any);
 const ApiAccountMeRoute = ApiAccountMeRouteImport.update({
   id: "/api/account/me",
@@ -157,6 +240,17 @@ const ApiConnectRevokeMachineRoute = ApiConnectRevokeMachineRouteImport.update({
   path: "/api/connect/revoke-machine",
   getParentRoute: () => rootRouteImport,
 } as any);
+const ApiMcpGrantsRoute = ApiMcpGrantsRouteImport.update({
+  id: "/api/mcp/grants",
+  path: "/api/mcp/grants",
+  getParentRoute: () => rootRouteImport,
+} as any);
+const MarketplaceBuiltinPluginRoute =
+  MarketplaceBuiltinPluginRouteImport.update({
+    id: "/marketplace/builtin/$plugin",
+    path: "/marketplace/builtin/$plugin",
+    getParentRoute: () => rootRouteImport,
+  } as any);
 const MarketplaceOgPluginIdRoute = MarketplaceOgPluginIdRouteImport.update({
   id: "/marketplace/og/$pluginId",
   path: "/marketplace/og/$pluginId",
@@ -187,24 +281,47 @@ const ApiAccountLinkStartRoute = ApiAccountLinkStartRouteImport.update({
   path: "/api/account/link/start",
   getParentRoute: () => rootRouteImport,
 } as any);
+const ApiMcpGrantsRevokeRoute = ApiMcpGrantsRevokeRouteImport.update({
+  id: "/api/mcp/grants_/revoke",
+  path: "/api/mcp/grants/revoke",
+  getParentRoute: () => rootRouteImport,
+} as any);
+const MarketplaceIndexV1SplatRoute = MarketplaceIndexV1SplatRouteImport.update({
+  id: "/marketplace/index/v1/$",
+  path: "/marketplace/index/v1/$",
+  getParentRoute: () => rootRouteImport,
+} as any);
 
 export interface FileRoutesByFullPath {
   "/": typeof IndexRoute;
+  "/$slug": typeof SlugRoute;
   "/blog": typeof BlogRoute;
+  "/brand": typeof BrandRoute;
   "/changelog": typeof ChangelogRoute;
   "/dashboard": typeof DashboardRoute;
   "/link": typeof LinkRoute;
   "/marketplace": typeof MarketplaceRouteWithChildren;
+  "/plugin-guide": typeof PluginGuideRoute;
   "/privacy": typeof PrivacyRoute;
   "/robots.txt": typeof RobotsDottxtRoute;
   "/sitemap.xml": typeof SitemapDotxmlRoute;
+  "/uninstall": typeof UninstallRoute;
   "/.well-known/apple-app-site-association": typeof DotwellKnownAppleAppSiteAssociationRoute;
   "/.well-known/assetlinks.json": typeof DotwellKnownAssetlinksDotjsonRoute;
+  "/.well-known/oauth-authorization-server": typeof DotwellKnownOauthAuthorizationServerRoute;
   "/api/subscribe": typeof ApiSubscribeRoute;
   "/blog/$slug": typeof BlogSlugRoute;
+  "/compare/$slug": typeof CompareSlugRoute;
   "/download/linux": typeof DownloadLinuxRoute;
   "/download/macos": typeof DownloadMacosRoute;
+  "/download/windows": typeof DownloadWindowsRoute;
+  "/guides/$slug": typeof GuidesSlugRoute;
   "/marketplace/$pluginId": typeof MarketplacePluginIdRoute;
+  "/marketplace/publish": typeof MarketplacePublishRoute;
+  "/oauth/authorize": typeof OauthAuthorizeRoute;
+  "/oauth/revoke": typeof OauthRevokeRoute;
+  "/oauth/token": typeof OauthTokenRoute;
+  "/download/": typeof DownloadIndexRoute;
   "/api/account/me": typeof ApiAccountMeRoute;
   "/api/auth/$": typeof ApiAuthSplatRoute;
   "/api/connect/machine-code": typeof ApiConnectMachineCodeRoute;
@@ -212,30 +329,47 @@ export interface FileRoutesByFullPath {
   "/api/connect/redeem": typeof ApiConnectRedeemRoute;
   "/api/connect/redeem-machine": typeof ApiConnectRedeemMachineRoute;
   "/api/connect/revoke-machine": typeof ApiConnectRevokeMachineRoute;
+  "/api/mcp/grants": typeof ApiMcpGrantsRoute;
+  "/marketplace/builtin/$plugin": typeof MarketplaceBuiltinPluginRoute;
   "/marketplace/og/$pluginId": typeof MarketplaceOgPluginIdRoute;
   "/marketplace/v1/$": typeof MarketplaceV1SplatRoute;
   "/marketplace/v2/$": typeof MarketplaceV2SplatRoute;
   "/marketplace/author/$github": typeof MarketplaceAuthorGithubRoute;
   "/api/account/link/poll": typeof ApiAccountLinkPollRoute;
   "/api/account/link/start": typeof ApiAccountLinkStartRoute;
+  "/api/mcp/grants/revoke": typeof ApiMcpGrantsRevokeRoute;
+  "/marketplace/index/v1/$": typeof MarketplaceIndexV1SplatRoute;
 }
 export interface FileRoutesByTo {
   "/": typeof IndexRoute;
+  "/$slug": typeof SlugRoute;
   "/blog": typeof BlogRoute;
+  "/brand": typeof BrandRoute;
   "/changelog": typeof ChangelogRoute;
   "/dashboard": typeof DashboardRoute;
   "/link": typeof LinkRoute;
   "/marketplace": typeof MarketplaceRouteWithChildren;
+  "/plugin-guide": typeof PluginGuideRoute;
   "/privacy": typeof PrivacyRoute;
   "/robots.txt": typeof RobotsDottxtRoute;
   "/sitemap.xml": typeof SitemapDotxmlRoute;
+  "/uninstall": typeof UninstallRoute;
   "/.well-known/apple-app-site-association": typeof DotwellKnownAppleAppSiteAssociationRoute;
   "/.well-known/assetlinks.json": typeof DotwellKnownAssetlinksDotjsonRoute;
+  "/.well-known/oauth-authorization-server": typeof DotwellKnownOauthAuthorizationServerRoute;
   "/api/subscribe": typeof ApiSubscribeRoute;
   "/blog/$slug": typeof BlogSlugRoute;
+  "/compare/$slug": typeof CompareSlugRoute;
   "/download/linux": typeof DownloadLinuxRoute;
   "/download/macos": typeof DownloadMacosRoute;
+  "/download/windows": typeof DownloadWindowsRoute;
+  "/guides/$slug": typeof GuidesSlugRoute;
   "/marketplace/$pluginId": typeof MarketplacePluginIdRoute;
+  "/marketplace/publish": typeof MarketplacePublishRoute;
+  "/oauth/authorize": typeof OauthAuthorizeRoute;
+  "/oauth/revoke": typeof OauthRevokeRoute;
+  "/oauth/token": typeof OauthTokenRoute;
+  "/download": typeof DownloadIndexRoute;
   "/api/account/me": typeof ApiAccountMeRoute;
   "/api/auth/$": typeof ApiAuthSplatRoute;
   "/api/connect/machine-code": typeof ApiConnectMachineCodeRoute;
@@ -243,31 +377,48 @@ export interface FileRoutesByTo {
   "/api/connect/redeem": typeof ApiConnectRedeemRoute;
   "/api/connect/redeem-machine": typeof ApiConnectRedeemMachineRoute;
   "/api/connect/revoke-machine": typeof ApiConnectRevokeMachineRoute;
+  "/api/mcp/grants": typeof ApiMcpGrantsRoute;
+  "/marketplace/builtin/$plugin": typeof MarketplaceBuiltinPluginRoute;
   "/marketplace/og/$pluginId": typeof MarketplaceOgPluginIdRoute;
   "/marketplace/v1/$": typeof MarketplaceV1SplatRoute;
   "/marketplace/v2/$": typeof MarketplaceV2SplatRoute;
   "/marketplace/author/$github": typeof MarketplaceAuthorGithubRoute;
   "/api/account/link/poll": typeof ApiAccountLinkPollRoute;
   "/api/account/link/start": typeof ApiAccountLinkStartRoute;
+  "/api/mcp/grants/revoke": typeof ApiMcpGrantsRevokeRoute;
+  "/marketplace/index/v1/$": typeof MarketplaceIndexV1SplatRoute;
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport;
   "/": typeof IndexRoute;
+  "/$slug": typeof SlugRoute;
   "/blog": typeof BlogRoute;
+  "/brand": typeof BrandRoute;
   "/changelog": typeof ChangelogRoute;
   "/dashboard": typeof DashboardRoute;
   "/link": typeof LinkRoute;
   "/marketplace_": typeof MarketplaceRouteWithChildren;
+  "/plugin-guide": typeof PluginGuideRoute;
   "/privacy": typeof PrivacyRoute;
   "/robots.txt": typeof RobotsDottxtRoute;
   "/sitemap.xml": typeof SitemapDotxmlRoute;
+  "/uninstall": typeof UninstallRoute;
   "/.well-known/apple-app-site-association": typeof DotwellKnownAppleAppSiteAssociationRoute;
   "/.well-known/assetlinks.json": typeof DotwellKnownAssetlinksDotjsonRoute;
+  "/.well-known/oauth-authorization-server": typeof DotwellKnownOauthAuthorizationServerRoute;
   "/api/subscribe": typeof ApiSubscribeRoute;
   "/blog_/$slug": typeof BlogSlugRoute;
+  "/compare/$slug": typeof CompareSlugRoute;
   "/download/linux": typeof DownloadLinuxRoute;
   "/download/macos": typeof DownloadMacosRoute;
+  "/download/windows": typeof DownloadWindowsRoute;
+  "/guides/$slug": typeof GuidesSlugRoute;
   "/marketplace_/$pluginId": typeof MarketplacePluginIdRoute;
+  "/marketplace_/publish": typeof MarketplacePublishRoute;
+  "/oauth/authorize": typeof OauthAuthorizeRoute;
+  "/oauth/revoke": typeof OauthRevokeRoute;
+  "/oauth/token": typeof OauthTokenRoute;
+  "/download/": typeof DownloadIndexRoute;
   "/api/account/me": typeof ApiAccountMeRoute;
   "/api/auth/$": typeof ApiAuthSplatRoute;
   "/api/connect/machine-code": typeof ApiConnectMachineCodeRoute;
@@ -275,32 +426,49 @@ export interface FileRoutesById {
   "/api/connect/redeem": typeof ApiConnectRedeemRoute;
   "/api/connect/redeem-machine": typeof ApiConnectRedeemMachineRoute;
   "/api/connect/revoke-machine": typeof ApiConnectRevokeMachineRoute;
+  "/api/mcp/grants": typeof ApiMcpGrantsRoute;
+  "/marketplace/builtin/$plugin": typeof MarketplaceBuiltinPluginRoute;
   "/marketplace/og/$pluginId": typeof MarketplaceOgPluginIdRoute;
   "/marketplace/v1/$": typeof MarketplaceV1SplatRoute;
   "/marketplace/v2/$": typeof MarketplaceV2SplatRoute;
   "/marketplace_/author/$github": typeof MarketplaceAuthorGithubRoute;
   "/api/account/link/poll": typeof ApiAccountLinkPollRoute;
   "/api/account/link/start": typeof ApiAccountLinkStartRoute;
+  "/api/mcp/grants_/revoke": typeof ApiMcpGrantsRevokeRoute;
+  "/marketplace/index/v1/$": typeof MarketplaceIndexV1SplatRoute;
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath;
   fullPaths:
     | "/"
+    | "/$slug"
     | "/blog"
+    | "/brand"
     | "/changelog"
     | "/dashboard"
     | "/link"
     | "/marketplace"
+    | "/plugin-guide"
     | "/privacy"
     | "/robots.txt"
     | "/sitemap.xml"
+    | "/uninstall"
     | "/.well-known/apple-app-site-association"
     | "/.well-known/assetlinks.json"
+    | "/.well-known/oauth-authorization-server"
     | "/api/subscribe"
     | "/blog/$slug"
+    | "/compare/$slug"
     | "/download/linux"
     | "/download/macos"
+    | "/download/windows"
+    | "/guides/$slug"
     | "/marketplace/$pluginId"
+    | "/marketplace/publish"
+    | "/oauth/authorize"
+    | "/oauth/revoke"
+    | "/oauth/token"
+    | "/download/"
     | "/api/account/me"
     | "/api/auth/$"
     | "/api/connect/machine-code"
@@ -308,30 +476,47 @@ export interface FileRouteTypes {
     | "/api/connect/redeem"
     | "/api/connect/redeem-machine"
     | "/api/connect/revoke-machine"
+    | "/api/mcp/grants"
+    | "/marketplace/builtin/$plugin"
     | "/marketplace/og/$pluginId"
     | "/marketplace/v1/$"
     | "/marketplace/v2/$"
     | "/marketplace/author/$github"
     | "/api/account/link/poll"
-    | "/api/account/link/start";
+    | "/api/account/link/start"
+    | "/api/mcp/grants/revoke"
+    | "/marketplace/index/v1/$";
   fileRoutesByTo: FileRoutesByTo;
   to:
     | "/"
+    | "/$slug"
     | "/blog"
+    | "/brand"
     | "/changelog"
     | "/dashboard"
     | "/link"
     | "/marketplace"
+    | "/plugin-guide"
     | "/privacy"
     | "/robots.txt"
     | "/sitemap.xml"
+    | "/uninstall"
     | "/.well-known/apple-app-site-association"
     | "/.well-known/assetlinks.json"
+    | "/.well-known/oauth-authorization-server"
     | "/api/subscribe"
     | "/blog/$slug"
+    | "/compare/$slug"
     | "/download/linux"
     | "/download/macos"
+    | "/download/windows"
+    | "/guides/$slug"
     | "/marketplace/$pluginId"
+    | "/marketplace/publish"
+    | "/oauth/authorize"
+    | "/oauth/revoke"
+    | "/oauth/token"
+    | "/download"
     | "/api/account/me"
     | "/api/auth/$"
     | "/api/connect/machine-code"
@@ -339,30 +524,47 @@ export interface FileRouteTypes {
     | "/api/connect/redeem"
     | "/api/connect/redeem-machine"
     | "/api/connect/revoke-machine"
+    | "/api/mcp/grants"
+    | "/marketplace/builtin/$plugin"
     | "/marketplace/og/$pluginId"
     | "/marketplace/v1/$"
     | "/marketplace/v2/$"
     | "/marketplace/author/$github"
     | "/api/account/link/poll"
-    | "/api/account/link/start";
+    | "/api/account/link/start"
+    | "/api/mcp/grants/revoke"
+    | "/marketplace/index/v1/$";
   id:
     | "__root__"
     | "/"
+    | "/$slug"
     | "/blog"
+    | "/brand"
     | "/changelog"
     | "/dashboard"
     | "/link"
     | "/marketplace_"
+    | "/plugin-guide"
     | "/privacy"
     | "/robots.txt"
     | "/sitemap.xml"
+    | "/uninstall"
     | "/.well-known/apple-app-site-association"
     | "/.well-known/assetlinks.json"
+    | "/.well-known/oauth-authorization-server"
     | "/api/subscribe"
     | "/blog_/$slug"
+    | "/compare/$slug"
     | "/download/linux"
     | "/download/macos"
+    | "/download/windows"
+    | "/guides/$slug"
     | "/marketplace_/$pluginId"
+    | "/marketplace_/publish"
+    | "/oauth/authorize"
+    | "/oauth/revoke"
+    | "/oauth/token"
+    | "/download/"
     | "/api/account/me"
     | "/api/auth/$"
     | "/api/connect/machine-code"
@@ -370,30 +572,46 @@ export interface FileRouteTypes {
     | "/api/connect/redeem"
     | "/api/connect/redeem-machine"
     | "/api/connect/revoke-machine"
+    | "/api/mcp/grants"
+    | "/marketplace/builtin/$plugin"
     | "/marketplace/og/$pluginId"
     | "/marketplace/v1/$"
     | "/marketplace/v2/$"
     | "/marketplace_/author/$github"
     | "/api/account/link/poll"
-    | "/api/account/link/start";
+    | "/api/account/link/start"
+    | "/api/mcp/grants_/revoke"
+    | "/marketplace/index/v1/$";
   fileRoutesById: FileRoutesById;
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute;
+  SlugRoute: typeof SlugRoute;
   BlogRoute: typeof BlogRoute;
+  BrandRoute: typeof BrandRoute;
   ChangelogRoute: typeof ChangelogRoute;
   DashboardRoute: typeof DashboardRoute;
   LinkRoute: typeof LinkRoute;
   MarketplaceRoute: typeof MarketplaceRouteWithChildren;
+  PluginGuideRoute: typeof PluginGuideRoute;
   PrivacyRoute: typeof PrivacyRoute;
   RobotsDottxtRoute: typeof RobotsDottxtRoute;
   SitemapDotxmlRoute: typeof SitemapDotxmlRoute;
+  UninstallRoute: typeof UninstallRoute;
   DotwellKnownAppleAppSiteAssociationRoute: typeof DotwellKnownAppleAppSiteAssociationRoute;
   DotwellKnownAssetlinksDotjsonRoute: typeof DotwellKnownAssetlinksDotjsonRoute;
+  DotwellKnownOauthAuthorizationServerRoute: typeof DotwellKnownOauthAuthorizationServerRoute;
   ApiSubscribeRoute: typeof ApiSubscribeRoute;
   BlogSlugRoute: typeof BlogSlugRoute;
+  CompareSlugRoute: typeof CompareSlugRoute;
   DownloadLinuxRoute: typeof DownloadLinuxRoute;
   DownloadMacosRoute: typeof DownloadMacosRoute;
+  DownloadWindowsRoute: typeof DownloadWindowsRoute;
+  GuidesSlugRoute: typeof GuidesSlugRoute;
+  OauthAuthorizeRoute: typeof OauthAuthorizeRoute;
+  OauthRevokeRoute: typeof OauthRevokeRoute;
+  OauthTokenRoute: typeof OauthTokenRoute;
+  DownloadIndexRoute: typeof DownloadIndexRoute;
   ApiAccountMeRoute: typeof ApiAccountMeRoute;
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute;
   ApiConnectMachineCodeRoute: typeof ApiConnectMachineCodeRoute;
@@ -401,11 +619,15 @@ export interface RootRouteChildren {
   ApiConnectRedeemRoute: typeof ApiConnectRedeemRoute;
   ApiConnectRedeemMachineRoute: typeof ApiConnectRedeemMachineRoute;
   ApiConnectRevokeMachineRoute: typeof ApiConnectRevokeMachineRoute;
+  ApiMcpGrantsRoute: typeof ApiMcpGrantsRoute;
+  MarketplaceBuiltinPluginRoute: typeof MarketplaceBuiltinPluginRoute;
   MarketplaceOgPluginIdRoute: typeof MarketplaceOgPluginIdRoute;
   MarketplaceV1SplatRoute: typeof MarketplaceV1SplatRoute;
   MarketplaceV2SplatRoute: typeof MarketplaceV2SplatRoute;
   ApiAccountLinkPollRoute: typeof ApiAccountLinkPollRoute;
   ApiAccountLinkStartRoute: typeof ApiAccountLinkStartRoute;
+  ApiMcpGrantsRevokeRoute: typeof ApiMcpGrantsRevokeRoute;
+  MarketplaceIndexV1SplatRoute: typeof MarketplaceIndexV1SplatRoute;
 }
 
 declare module "@tanstack/react-router" {
@@ -417,11 +639,25 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof IndexRouteImport;
       parentRoute: typeof rootRouteImport;
     };
+    "/$slug": {
+      id: "/$slug";
+      path: "/$slug";
+      fullPath: "/$slug";
+      preLoaderRoute: typeof SlugRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
     "/blog": {
       id: "/blog";
       path: "/blog";
       fullPath: "/blog";
       preLoaderRoute: typeof BlogRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/brand": {
+      id: "/brand";
+      path: "/brand";
+      fullPath: "/brand";
+      preLoaderRoute: typeof BrandRouteImport;
       parentRoute: typeof rootRouteImport;
     };
     "/changelog": {
@@ -452,6 +688,13 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof MarketplaceRouteImport;
       parentRoute: typeof rootRouteImport;
     };
+    "/plugin-guide": {
+      id: "/plugin-guide";
+      path: "/plugin-guide";
+      fullPath: "/plugin-guide";
+      preLoaderRoute: typeof PluginGuideRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
     "/privacy": {
       id: "/privacy";
       path: "/privacy";
@@ -473,6 +716,13 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof SitemapDotxmlRouteImport;
       parentRoute: typeof rootRouteImport;
     };
+    "/uninstall": {
+      id: "/uninstall";
+      path: "/uninstall";
+      fullPath: "/uninstall";
+      preLoaderRoute: typeof UninstallRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
     "/.well-known/apple-app-site-association": {
       id: "/.well-known/apple-app-site-association";
       path: "/.well-known/apple-app-site-association";
@@ -485,6 +735,13 @@ declare module "@tanstack/react-router" {
       path: "/.well-known/assetlinks.json";
       fullPath: "/.well-known/assetlinks.json";
       preLoaderRoute: typeof DotwellKnownAssetlinksDotjsonRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/.well-known/oauth-authorization-server": {
+      id: "/.well-known/oauth-authorization-server";
+      path: "/.well-known/oauth-authorization-server";
+      fullPath: "/.well-known/oauth-authorization-server";
+      preLoaderRoute: typeof DotwellKnownOauthAuthorizationServerRouteImport;
       parentRoute: typeof rootRouteImport;
     };
     "/api/subscribe": {
@@ -501,6 +758,20 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof BlogSlugRouteImport;
       parentRoute: typeof rootRouteImport;
     };
+    "/compare/$slug": {
+      id: "/compare/$slug";
+      path: "/compare/$slug";
+      fullPath: "/compare/$slug";
+      preLoaderRoute: typeof CompareSlugRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/download/": {
+      id: "/download/";
+      path: "/download";
+      fullPath: "/download/";
+      preLoaderRoute: typeof DownloadIndexRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
     "/download/linux": {
       id: "/download/linux";
       path: "/download/linux";
@@ -515,12 +786,54 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof DownloadMacosRouteImport;
       parentRoute: typeof rootRouteImport;
     };
+    "/download/windows": {
+      id: "/download/windows";
+      path: "/download/windows";
+      fullPath: "/download/windows";
+      preLoaderRoute: typeof DownloadWindowsRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/guides/$slug": {
+      id: "/guides/$slug";
+      path: "/guides/$slug";
+      fullPath: "/guides/$slug";
+      preLoaderRoute: typeof GuidesSlugRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
     "/marketplace_/$pluginId": {
       id: "/marketplace_/$pluginId";
       path: "/$pluginId";
       fullPath: "/marketplace/$pluginId";
       preLoaderRoute: typeof MarketplacePluginIdRouteImport;
       parentRoute: typeof MarketplaceRoute;
+    };
+    "/marketplace_/publish": {
+      id: "/marketplace_/publish";
+      path: "/publish";
+      fullPath: "/marketplace/publish";
+      preLoaderRoute: typeof MarketplacePublishRouteImport;
+      parentRoute: typeof MarketplaceRoute;
+    };
+    "/oauth/authorize": {
+      id: "/oauth/authorize";
+      path: "/oauth/authorize";
+      fullPath: "/oauth/authorize";
+      preLoaderRoute: typeof OauthAuthorizeRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/oauth/revoke": {
+      id: "/oauth/revoke";
+      path: "/oauth/revoke";
+      fullPath: "/oauth/revoke";
+      preLoaderRoute: typeof OauthRevokeRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/oauth/token": {
+      id: "/oauth/token";
+      path: "/oauth/token";
+      fullPath: "/oauth/token";
+      preLoaderRoute: typeof OauthTokenRouteImport;
+      parentRoute: typeof rootRouteImport;
     };
     "/api/account/me": {
       id: "/api/account/me";
@@ -571,6 +884,20 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiConnectRevokeMachineRouteImport;
       parentRoute: typeof rootRouteImport;
     };
+    "/api/mcp/grants": {
+      id: "/api/mcp/grants";
+      path: "/api/mcp/grants";
+      fullPath: "/api/mcp/grants";
+      preLoaderRoute: typeof ApiMcpGrantsRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/marketplace/builtin/$plugin": {
+      id: "/marketplace/builtin/$plugin";
+      path: "/marketplace/builtin/$plugin";
+      fullPath: "/marketplace/builtin/$plugin";
+      preLoaderRoute: typeof MarketplaceBuiltinPluginRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
     "/marketplace/og/$pluginId": {
       id: "/marketplace/og/$pluginId";
       path: "/marketplace/og/$pluginId";
@@ -613,16 +940,32 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiAccountLinkStartRouteImport;
       parentRoute: typeof rootRouteImport;
     };
+    "/api/mcp/grants_/revoke": {
+      id: "/api/mcp/grants_/revoke";
+      path: "/api/mcp/grants/revoke";
+      fullPath: "/api/mcp/grants/revoke";
+      preLoaderRoute: typeof ApiMcpGrantsRevokeRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/marketplace/index/v1/$": {
+      id: "/marketplace/index/v1/$";
+      path: "/marketplace/index/v1/$";
+      fullPath: "/marketplace/index/v1/$";
+      preLoaderRoute: typeof MarketplaceIndexV1SplatRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
   }
 }
 
 interface MarketplaceRouteChildren {
   MarketplacePluginIdRoute: typeof MarketplacePluginIdRoute;
+  MarketplacePublishRoute: typeof MarketplacePublishRoute;
   MarketplaceAuthorGithubRoute: typeof MarketplaceAuthorGithubRoute;
 }
 
 const MarketplaceRouteChildren: MarketplaceRouteChildren = {
   MarketplacePluginIdRoute: MarketplacePluginIdRoute,
+  MarketplacePublishRoute: MarketplacePublishRoute,
   MarketplaceAuthorGithubRoute: MarketplaceAuthorGithubRoute,
 };
 
@@ -632,21 +975,34 @@ const MarketplaceRouteWithChildren = MarketplaceRoute._addFileChildren(
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  SlugRoute: SlugRoute,
   BlogRoute: BlogRoute,
+  BrandRoute: BrandRoute,
   ChangelogRoute: ChangelogRoute,
   DashboardRoute: DashboardRoute,
   LinkRoute: LinkRoute,
   MarketplaceRoute: MarketplaceRouteWithChildren,
+  PluginGuideRoute: PluginGuideRoute,
   PrivacyRoute: PrivacyRoute,
   RobotsDottxtRoute: RobotsDottxtRoute,
   SitemapDotxmlRoute: SitemapDotxmlRoute,
+  UninstallRoute: UninstallRoute,
   DotwellKnownAppleAppSiteAssociationRoute:
     DotwellKnownAppleAppSiteAssociationRoute,
   DotwellKnownAssetlinksDotjsonRoute: DotwellKnownAssetlinksDotjsonRoute,
+  DotwellKnownOauthAuthorizationServerRoute:
+    DotwellKnownOauthAuthorizationServerRoute,
   ApiSubscribeRoute: ApiSubscribeRoute,
   BlogSlugRoute: BlogSlugRoute,
+  CompareSlugRoute: CompareSlugRoute,
   DownloadLinuxRoute: DownloadLinuxRoute,
   DownloadMacosRoute: DownloadMacosRoute,
+  DownloadWindowsRoute: DownloadWindowsRoute,
+  GuidesSlugRoute: GuidesSlugRoute,
+  OauthAuthorizeRoute: OauthAuthorizeRoute,
+  OauthRevokeRoute: OauthRevokeRoute,
+  OauthTokenRoute: OauthTokenRoute,
+  DownloadIndexRoute: DownloadIndexRoute,
   ApiAccountMeRoute: ApiAccountMeRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiConnectMachineCodeRoute: ApiConnectMachineCodeRoute,
@@ -654,11 +1010,15 @@ const rootRouteChildren: RootRouteChildren = {
   ApiConnectRedeemRoute: ApiConnectRedeemRoute,
   ApiConnectRedeemMachineRoute: ApiConnectRedeemMachineRoute,
   ApiConnectRevokeMachineRoute: ApiConnectRevokeMachineRoute,
+  ApiMcpGrantsRoute: ApiMcpGrantsRoute,
+  MarketplaceBuiltinPluginRoute: MarketplaceBuiltinPluginRoute,
   MarketplaceOgPluginIdRoute: MarketplaceOgPluginIdRoute,
   MarketplaceV1SplatRoute: MarketplaceV1SplatRoute,
   MarketplaceV2SplatRoute: MarketplaceV2SplatRoute,
   ApiAccountLinkPollRoute: ApiAccountLinkPollRoute,
   ApiAccountLinkStartRoute: ApiAccountLinkStartRoute,
+  ApiMcpGrantsRevokeRoute: ApiMcpGrantsRevokeRoute,
+  MarketplaceIndexV1SplatRoute: MarketplaceIndexV1SplatRoute,
 };
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

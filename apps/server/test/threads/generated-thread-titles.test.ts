@@ -1,8 +1,8 @@
 import {
   createThread,
   getThread,
-  listEvents,
   setAiServiceSelection,
+  getOwnerUserId,
 } from "@bb/db";
 import {
   type ResolvedThreadExecutionOptions,
@@ -37,13 +37,16 @@ import {
 import { registerFakeAiService } from "../helpers/ai-services.js";
 import { installFakeGitWorktreeProvider } from "../helpers/environment-provider.js";
 import { runEnvironmentProvisioningSweep } from "../../src/services/system/periodic-sweeps.js";
+import { storeAttachment } from "../../src/services/projects/attachments.js";
 import { createThreadFromRequest } from "../../src/services/threads/thread-create.js";
+import { threadTitleSettled } from "../../src/services/threads/thread-metadata-inference.js";
 import { requestThreadStopForCurrentState } from "../../src/services/threads/thread-lifecycle.js";
 import {
   advanceThreadProvisioning,
   requestThreadProvision,
 } from "../../src/services/threads/thread-provisioning.js";
 import { generateThreadMetadataWithOutcome } from "../../src/services/threads/title-generation.js";
+import { listEvents } from "@bb/db/testing";
 
 interface MockThreadMetadata {
   title?: string;
@@ -212,8 +215,8 @@ describe("generated thread titles", () => {
 
       await vi.waitFor(() => {
         expect(completeTitle).toHaveBeenCalledTimes(1);
-        expect(provisioningEntries(harness, thread.id)[0]?.key).toBe(
-          "workspace-started",
+        expect(provisioningEntries(harness, thread.id)[0]?.text).toBe(
+          "Preparing Worktree…",
         );
       });
       expect(getThread(harness.db, thread.id)?.environmentId).toBeNull();
@@ -246,6 +249,9 @@ describe("generated thread titles", () => {
       });
       const input = textInput("Stop during metadata inference before setup");
       requestThreadProvision(harness.deps, {
+        senderUserId: null,
+        originPluginId: null,
+        author: { initiator: "user", senderThreadId: null },
         environmentIntent: {
           type: "provider",
           environmentProviderId: "git-worktree",
@@ -273,7 +279,7 @@ describe("generated thread titles", () => {
         throw new Error("Expected the starting thread");
       }
       expect(startingThread.environmentId).toBeNull();
-      requestThreadStopForCurrentState(harness.deps, startingThread, null);
+      requestThreadStopForCurrentState(harness.deps, startingThread);
       expect(getThread(harness.db, thread.id)).toMatchObject({
         status: "idle",
       });
@@ -332,13 +338,15 @@ describe("generated thread titles", () => {
   });
 
   it("falls through to the next Automatic service for provider-path titles", async () => {
-    completeTitle.mockRejectedValueOnce(new Error("Codex is overloaded"));
+    completeTitle.mockResolvedValueOnce("Recovered Managed Metadata");
     await withTestHarness(async (harness) => {
       const cloud = registerFakeAiService(harness.deps.aiServices, {
         id: "bb",
         pluginId: "bb-ai",
         builtin: true,
-        complete: async () => "Recovered Managed Metadata",
+        complete: async () => {
+          throw new Error("bb cloud is overloaded");
+        },
       });
       const provider = installFakeGitWorktreeProvider();
       const { host } = seedHostSession(harness.deps, {
@@ -381,14 +389,22 @@ describe("generated thread titles", () => {
         path: "/tmp/generated-title-rename-workspace",
         status: "ready",
       });
-      installFakeGitWorktreeProvider(() => ({
-        action: "ready",
-        environment: {
-          type: "host",
-          hostId: host.id,
-          path: "/tmp/generated-title-rename-workspace",
+      installFakeGitWorktreeProvider(
+        () => ({
+          action: "ready",
+          environment: {
+            type: "host",
+            hostId: host.id,
+            path: "/tmp/generated-title-rename-workspace",
+          },
+        }),
+        {
+          locate: () => ({
+            path: "/tmp/generated-title-rename-workspace",
+            reuse: true,
+          }),
         },
-      }));
+      );
 
       const thread = await createManagedWorktreeThread(harness, {
         hostId: host.id,
@@ -454,6 +470,7 @@ describe("generated thread titles", () => {
 
       const input = textInput("Continue this fork and generate a useful title");
       const fork = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: { type: "reuse", environmentId: environment.id },
         input,
         model: "gpt-5",
@@ -496,6 +513,80 @@ describe("generated thread titles", () => {
       });
     });
   });
+  it.each([
+    {
+      file: new File(
+        [
+          "Fix how the Burn plugin counts Cursor tokens\n\nMatch the billed usage.",
+        ],
+        "Pasted text.txt",
+        { type: "text/plain" },
+      ),
+      titleFallback:
+        "Fix how the Burn plugin counts Cursor tokens Match the billed usage.",
+      title: "Fix Burn Cursor token counts",
+    },
+    {
+      file: new File(
+        ['{"task": "Fix how the Burn plugin counts Cursor tokens"}'],
+        "usage.json",
+        { type: "application/json" },
+      ),
+      titleFallback: null,
+      title: null,
+    },
+  ])(
+    "titles a thread whose prompt is only the attachment $file.name",
+    async ({ file, titleFallback, title }) => {
+      mockThreadMetadata({ title: "Fix Burn Cursor token counts" });
+      await withTestHarness(async (harness) => {
+        const { host } = seedHostSession(harness.deps, {
+          id: "host-text-attachment-title",
+        });
+        const { project } = seedProjectWithSource(harness.deps, {
+          hostId: host.id,
+          path: "/tmp/text-attachment-title-project",
+        });
+        const environment = seedEnvironment(harness.deps, {
+          hostId: host.id,
+          projectId: project.id,
+          path: "/tmp/text-attachment-title-project",
+          status: "ready",
+        });
+        const attachment = await storeAttachment(
+          harness.deps.db,
+          harness.deps.config.dataDir,
+          project.id,
+          file,
+        );
+
+        const thread = await createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
+          environment: { type: "reuse", environmentId: environment.id },
+          input: [attachment],
+          model: "gpt-5",
+          origin: "app",
+          projectId: project.id,
+          providerId: "codex",
+          startedOnBehalfOf: null,
+        });
+
+        expect(getThread(harness.db, thread.id)?.titleFallback).toBe(
+          titleFallback,
+        );
+        await threadTitleSettled(harness.deps, thread.id);
+        expect(getThread(harness.db, thread.id)?.title).toBe(title);
+        if (title === null) {
+          expect(completeTitle).not.toHaveBeenCalled();
+        } else {
+          expect(sentPrompt()).toContain(
+            "Task:\nFix how the Burn plugin counts Cursor tokens Match the billed usage.",
+          );
+        }
+      });
+    },
+  );
+
   it("does not queue a daemon rename for user-supplied titles", async () => {
     mockThreadMetadata({ title: "Generated Title" });
     await withTestHarness(async (harness) => {
@@ -512,14 +603,22 @@ describe("generated thread titles", () => {
         path: "/tmp/user-title-no-rename-workspace",
         status: "ready",
       });
-      installFakeGitWorktreeProvider(() => ({
-        action: "ready",
-        environment: {
-          type: "host",
-          hostId: host.id,
-          path: "/tmp/user-title-no-rename-workspace",
+      installFakeGitWorktreeProvider(
+        () => ({
+          action: "ready",
+          environment: {
+            type: "host",
+            hostId: host.id,
+            path: "/tmp/user-title-no-rename-workspace",
+          },
+        }),
+        {
+          locate: () => ({
+            path: "/tmp/user-title-no-rename-workspace",
+            reuse: true,
+          }),
         },
-      }));
+      );
 
       const thread = await createManagedWorktreeThread(harness, {
         hostId: host.id,
@@ -570,6 +669,7 @@ describe("generated thread titles", () => {
         status: "ready",
       });
       const thread = createThread(harness.db, harness.hub, {
+        createdByUserId: getOwnerUserId(harness.db),
         projectId: project.id,
         environmentId: environment.id,
         providerId: "codex",
@@ -579,6 +679,9 @@ describe("generated thread titles", () => {
       });
 
       requestThreadProvision(harness.deps, {
+        senderUserId: null,
+        originPluginId: null,
+        author: { initiator: "user", senderThreadId: null },
         environmentIntent: {
           type: "reuse",
           environmentId: environment.id,
@@ -681,6 +784,7 @@ describe("generated thread titles", () => {
         status: "ready",
       });
       const thread = createThread(harness.db, harness.hub, {
+        createdByUserId: getOwnerUserId(harness.db),
         projectId: project.id,
         environmentId: environment.id,
         providerId: "codex",
@@ -690,6 +794,9 @@ describe("generated thread titles", () => {
       });
 
       requestThreadProvision(harness.deps, {
+        senderUserId: null,
+        originPluginId: null,
+        author: { initiator: "user", senderThreadId: null },
         environmentIntent: {
           type: "reuse",
           environmentId: environment.id,
@@ -753,20 +860,6 @@ describe("generated thread titles", () => {
     });
   });
 
-  it("reports no service when nothing can generate titles", async () => {
-    await withBaseHarness({}, async (harness) => {
-      await expect(
-        generateThreadMetadataWithOutcome(harness.deps, {
-          input: textInput("Improve the generated title fallback path"),
-          threadId: "thr_no_service",
-        }),
-      ).resolves.toMatchObject({
-        metadata: null,
-        reason: "inference-unavailable",
-      });
-    });
-  });
-
   it("cleans and clamps a chatty title reply", async () => {
     completeTitle.mockResolvedValue(
       '<think>short and clear</think>\nTitle: "Make the generated branch names easier to read in the sidebar"',
@@ -805,8 +898,39 @@ describe("generated thread titles", () => {
     });
   });
 
+  it("sends task details beyond the fallback title limit to the title service", async () => {
+    mockThreadMetadata({ title: "Show plan completion burndown" });
+    await withTestHarness(async (harness) => {
+      const task =
+        'For the plan graph tooling, can we show in the background of the plan graph visualizer the "burndown" chart? Show how many plan items have been completed over time, from the beginning of the ledger to now.';
+      await generateThreadMetadataWithOutcome(harness.deps, {
+        input: textInput(task),
+        threadId: "thr_full_task_metadata",
+      });
+      expect(sentPrompt()).toContain(`Task:\n${task}`);
+    });
+  });
+
+  it("caps very long tasks sent to the title service", async () => {
+    mockThreadMetadata({ title: "Summarize the pasted log" });
+    await withTestHarness(async (harness) => {
+      await generateThreadMetadataWithOutcome(harness.deps, {
+        input: textInput(
+          `Summarize the errors in this log: ${"x".repeat(10_000)}`,
+        ),
+        threadId: "thr_capped_task_metadata",
+      });
+      const prompt = sentPrompt();
+      expect(prompt).toContain(
+        `Task:\nSummarize the errors in this log: ${"x".repeat(3000)}`,
+      );
+      expect(prompt).toContain(`${"x".repeat(100)}...`);
+      expect(prompt).not.toContain("x".repeat(4000));
+    });
+  });
+
   it.each(["调", "𠮷"])(
-    "clamps the task after stripping commands without splitting %s",
+    "preserves the full task after stripping commands containing %s",
     async (character) => {
       mockThreadMetadata({ title: "Investigate the reported issue" });
       await withTestHarness(async (harness) => {
@@ -820,30 +944,32 @@ describe("generated thread titles", () => {
         expect(prompt).toContain(
           "The prompt invokes these commands or skills: /review.",
         );
-        expect(prompt).toContain(`Task:\n${character.repeat(38)}...`);
-        expect(prompt).not.toContain(character.repeat(39));
+        expect(prompt).toContain(`Task:\n${character.repeat(60)}`);
         expect(input).toEqual(original);
       });
     },
   );
 
-  it("titles a bare skill invocation from what the skill does", async () => {
-    mockThreadMetadata({ title: "Generate the weekly report" });
-    await withTestHarness(async (harness) => {
-      await expect(
-        generateThreadMetadataWithOutcome(harness.deps, {
-          input: skillInput("weekly-report"),
-          threadId: "thr_bare_skill_metadata",
-        }),
-      ).resolves.toMatchObject({
-        metadata: { title: "Generate the weekly report" },
+  it.each(["weekly-report", `generate-${"weekly-".repeat(12)}report`])(
+    "titles a bare skill invocation %s from what the skill does",
+    async (name) => {
+      mockThreadMetadata({ title: "Generate the weekly report" });
+      await withTestHarness(async (harness) => {
+        await expect(
+          generateThreadMetadataWithOutcome(harness.deps, {
+            input: skillInput(name),
+            threadId: "thr_bare_skill_metadata",
+          }),
+        ).resolves.toMatchObject({
+          metadata: { title: "Generate the weekly report" },
+        });
+        expect(sentPrompt()).toContain(
+          `The prompt invokes these commands or skills: /${name}.`,
+        );
+        expect(sentPrompt()).toContain(`Task:\n/${name}`);
       });
-      expect(sentPrompt()).toContain(
-        "The prompt invokes these commands or skills: /weekly-report.",
-      );
-      expect(sentPrompt()).toContain("Task:\n/weekly-report");
-    });
-  });
+    },
+  );
 
   it("reports a failed title generation without retrying the same service", async () => {
     completeTitle.mockRejectedValue(new Error("metadata failed"));

@@ -1,10 +1,21 @@
 # Core command index
 
-This index lists every command path that the core CLI registers, including aliases: `thread get|view|status` run `thread show`, `thread message|send` run `thread tell`, `thread messages|timeline` run `thread log`, `thread create|new` run `thread spawn`, `terminal read` runs `terminal output`, `plugin uninstall` runs `plugin remove`, and `environment get` runs `environment show`. At the top level `bb host`, `bb hosts`, and `bb machines` run `bb machine`, `bb env` runs `bb environment`, and the plurals `threads`, `projects`, `terminals`, `providers`, `plugins`, and `skills` run their singular command, unless a plugin registers that name. `bb guide commands <group>` prints a group's commands with every option on one page. Read the task-specific reference before you use a command. Check live help for flags and defaults.
+This index lists every command path that the core CLI registers, including aliases: `thread get|view|status` run `thread show`, `thread message|send` run `thread tell`, `thread messages|timeline` run `thread log`, `thread create|new` run `thread spawn`, `terminal read` runs `terminal output`, `plugin uninstall` runs `plugin remove`, and `environment get` runs `environment show`. At the top level `bb host`, `bb hosts`, and `bb machines` run `bb machine`, `bb env` runs `bb environment`, and the plurals `threads`, `projects`, `terminals`, `providers`, `plugins`, and `skills` run their singular command, unless a plugin registers that name. `bb guide commands <group>` prints a group's commands with every option on one page. Check live help for flags and defaults.
 
 ## status
 
 - `bb status`
+
+## access
+
+- `bb access`
+- `bb access pair`
+- `bb access login`
+- `bb access logout`
+- `bb access status`
+- `bb access require-sign-in`
+- `bb access list`
+- `bb access revoke`
 
 ## settings
 
@@ -15,7 +26,12 @@ This index lists every command path that the core CLI registers, including alias
 - `bb settings ai-services show`
 - `bb settings ai-services set`
 - `bb settings ai-services test`
+- `bb settings cli-command`
+- `bb settings cli-command show`
+- `bb settings cli-command install`
+- `bb settings cli-command remove`
 - `bb settings general`
+- `bb settings replay-onboarding`
 - `bb settings completed-turns`
 - `bb settings experiment`
 - `bb settings keyboard`
@@ -32,6 +48,8 @@ This index lists every command path that the core CLI registers, including alias
 - `bb settings version`
 - `bb settings reload`
 
+`bb settings usage` accepts `--refresh` to fetch fresh provider usage.
+
 ## project
 
 - `bb project`
@@ -39,10 +57,16 @@ This index lists every command path that the core CLI registers, including alias
 - `bb project source add`
 - `bb project source update`
 - `bb project source delete`
+- `bb project folder`
+- `bb project folder list`
+- `bb project folder add`
+- `bb project folder update`
+- `bb project folder remove`
 - `bb project attachment`
 - `bb project attachment upload`
 - `bb project attachment download`
 - `bb project list`
+- `bb project discover`
 - `bb project history`
 - `bb project reorder`
 - `bb project branches`
@@ -55,7 +79,10 @@ This index lists every command path that the core CLI registers, including alias
 - `bb project update`
 - `bb project delete`
 
-`bb project show <id>` accepts `proj_personal` to inspect Personal.
+## prompt-history
+
+- `bb prompt-history`
+- `bb prompt-history list`
 
 ## provider
 
@@ -64,6 +91,8 @@ This index lists every command path that the core CLI registers, including alias
 - `bb provider enable`
 - `bb provider disable`
 - `bb provider models`
+
+It lists primary and selected-only models. Use `--selected-model <model-id>` to discover a model's reasoning choices.
 
 ## machine
 
@@ -79,6 +108,7 @@ This index lists every command path that the core CLI registers, including alias
 - `bb machine show`
 - `bb machine reconnect`
 - `bb machine rename`
+- `bb machine set`
 - `bb machine remove`
 - `bb machine suspend`
 - `bb machine resume`
@@ -89,15 +119,14 @@ This index lists every command path that the core CLI registers, including alias
 - `bb machine provider-cli status`
 - `bb machine provider-cli install`
 
-`bb thread spawn --new-machine <provider-id>` creates a machine for a new
-environment and requires `--environment-provider <id>`. For a composed option,
-use `--environment-provider modal-sandbox` alone. `--machine-inputs <json>`
-configures the machine with optional configured `preset` and `image` names;
-`--environment-inputs <json>` configures the workspace. Neither carries secrets.
-
 ## server
 
 - `bb server`
+- `bb server access`
+- `bb server access list`
+- `bb server access add`
+- `bb server access remove`
+- `bb server access order`
 - `bb server move`
 - `bb server move status`
 - `bb server move cancel`
@@ -106,15 +135,9 @@ configures the machine with optional configured `preset` and `image` names;
 - `bb server unlock`
 - `bb server allow-connect`
 - `bb server delete-old-copy`
+- `bb server sweeps`
+- `bb server sweeps retry`
 - `bb server install-machine-service`
-
-`move`, `move status`, `move cancel`, and `export` call the running server.
-Server moves are experimental; agents run `move` (without `--check`),
-`move cancel`, and `unlock` only after the user explicitly confirms.
-`import`, `unlock`, `allow-connect`, and `delete-old-copy` act on a local data
-directory (`--data-dir`, else `BB_DATA_DIR`, else `~/.bb`) and never call a
-server. `install-machine-service` acts on the same local data directory after a
-move and downloads the new server's bb-app package for its service.
 
 ## updates
 
@@ -124,6 +147,8 @@ move and downloads the new server's bb-app package for its service.
 - `bb updates app`
 - `bb updates app status`
 - `bb updates app apply`
+- `bb updates app cancel`
+- `bb updates app auto`
 - `bb updates app dismiss`
 
 ## terminal
@@ -132,6 +157,7 @@ move and downloads the new server's bb-app package for its service.
 - `bb terminal list`
 - `bb terminal create`
 - `bb terminal start`
+- `bb terminal run`
 - `bb terminal show`
 - `bb terminal attach`
 - `bb terminal send`
@@ -152,6 +178,7 @@ move and downloads the new server's bb-app package for its service.
 - `bb thread create`
 - `bb thread new`
 - `bb thread fork`
+- `bb thread sidebar-page`
 - `bb thread list`
 - `bb thread show`
 - `bb thread get`
@@ -189,8 +216,11 @@ move and downloads the new server's bb-app package for its service.
 - `bb thread archive`
 - `bb thread unarchive`
 - `bb thread restore-environment`
+- `bb thread export`
+- `bb thread import`
 - `bb thread pin`
 - `bb thread unpin`
+- `bb thread regenerate-title`
 - `bb thread delete`
 - `bb thread edit-message`
 - `bb thread tell`
@@ -200,9 +230,18 @@ move and downloads the new server's bb-app package for its service.
 - `bb thread stop`
 - `bb thread compact`
 - `bb thread context`
+- `bb thread commands`
+- `bb thread options`
 - `bb thread clear`
 - `bb thread cancel-plan`
 - `bb thread clear-goal`
+- `bb thread background-tasks`
+- `bb thread background-tasks list`
+- `bb thread background-tasks stop`
+- `bb thread env`
+- `bb thread env list`
+- `bb thread env attach`
+- `bb thread env detach`
 - `bb thread interactions`
 - `bb thread interactions list`
 - `bb thread interactions show`
@@ -216,26 +255,17 @@ move and downloads the new server's bb-app package for its service.
 
 - `bb environment`
 - `bb environment providers`
+- `bb environment create`
 - `bb environment list`
 - `bb environment delete`
 - `bb environment cleanup`
 - `bb environment show`
+- `bb environment repos`
 - `bb environment get`
-- `bb environment status`
-- `bb environment branches`
 - `bb environment paths`
-- `bb environment diff`
-- `bb environment diff-files`
-- `bb environment diff-file`
-- `bb environment diff-patch`
 - `bb environment update`
 - `bb environment commit`
 - `bb environment archive-threads`
-- `bb environment pull-request`
-- `bb environment pull-request show`
-- `bb environment pull-request ready`
-- `bb environment pull-request draft`
-- `bb environment pull-request merge`
 
 ## file
 
@@ -267,12 +297,16 @@ move and downloads the new server's bb-app package for its service.
 - `bb plugin list`
 - `bb plugin source`
 - `bb plugin install`
+- `bb plugin install-jobs`
+- `bb plugin cancel-install`
 - `bb plugin outdated`
 - `bb plugin update`
+- `bb plugin update-jobs`
 - `bb plugin new`
 - `bb plugin types`
 - `bb plugin migrate`
 - `bb plugin build`
+- `bb plugin publish`
 - `bb plugin dev`
 - `bb plugin reload`
 - `bb plugin rpc`
@@ -282,6 +316,7 @@ move and downloads the new server's bb-app package for its service.
 - `bb plugin enable`
 - `bb plugin disable`
 - `bb plugin safe-mode`
+- `bb plugin prune`
 - `bb plugin config`
 - `bb plugin token`
 - `bb plugin run`
@@ -293,6 +328,8 @@ move and downloads the new server's bb-app package for its service.
 
 - `bb marketplace`
 - `bb marketplace add`
+- `bb marketplace disable`
+- `bb marketplace enable`
 - `bb marketplace list`
 - `bb marketplace refresh`
 - `bb marketplace remove`
@@ -321,8 +358,6 @@ move and downloads the new server's bb-app package for its service.
 - `bb diagnostics`
 - `bb diagnostics cli-errors`
 
-`bb diagnostics cli-errors` tallies the failed `bb` invocations recorded in `<data dir>/logs/cli-errors.jsonl` on this machine. It records the command path, the error code, and the unknown command or flag, never argument values. `BB_CLI_ERROR_LOG=0` turns recording off.
-
 ## voice
 
 - `bb voice`
@@ -343,14 +378,3 @@ move and downloads the new server's bb-app package for its service.
 - `bb browser watch`
 - `bb browser import-sources`
 - `bb browser import-cookies`
-
-Machine lists and name/ID selectors include machines still being created. Machine creation is durable: `create --no-wait` returns the creating host ID. `machine show <host-id>` reads progress and `machine remove <host-id>` cancels it. SIGINT only stops following.
-
-Machine environment: `bb machine env list`, `bb machine env set NAME`
-(value from stdin), and `bb machine env unset NAME`; all accept `--project <id>` for project overrides and `--json`. Omit `--project` for global settings.
-
-Standalone `bb machine create` machines remain until explicitly removed.
-
-To enroll an existing machine, run `bb machine create --provider manual`, then
-run its printed enrollment command on the target. The CLI waits until the daemon
-connects. With `--no-wait`, it returns the creating host ID immediately.

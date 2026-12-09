@@ -77,7 +77,7 @@ export function deriveRepoDirName(sourcePath: string): string {
 }
 
 export function resolveWorktreesRoot(dataDir: string): string {
-  return path.posix.join(dataDir, "worktrees");
+  return path.join(dataDir, "worktrees");
 }
 
 export function resolveWorktreeAttemptRoot(args: {
@@ -97,7 +97,7 @@ export function resolveWorktreeAttemptRoot(args: {
       "A worktree path key must be a single path segment",
     );
   }
-  return path.posix.join(resolveWorktreesRoot(args.dataDir), args.pathKey);
+  return path.join(resolveWorktreesRoot(args.dataDir), args.pathKey);
 }
 
 export function resolveWorktreeTargetPath(args: {
@@ -105,15 +105,14 @@ export function resolveWorktreeTargetPath(args: {
   pathKey: string;
   sourcePath: string;
 }): string {
-  return path.posix.join(
+  return path.join(
     resolveWorktreeAttemptRoot(args),
     deriveRepoDirName(args.sourcePath),
   );
 }
 
 export function resolveWorktreeChildPath(args: {
-  dataDir: string;
-  pathKey: string;
+  environmentRoot: string;
   childName: string;
 }): string {
   if (
@@ -127,5 +126,47 @@ export function resolveWorktreeChildPath(args: {
       "A managed worktree directory name must be a safe path segment",
     );
   }
-  return path.posix.join(resolveWorktreeAttemptRoot(args), args.childName);
+  return path.join(args.environmentRoot, args.childName);
+}
+
+export function resolveManagedEnvironmentRoot(args: {
+  dataDir: string;
+  worktreePath: string;
+}): string | null {
+  const environmentRoot = path.dirname(path.resolve(args.worktreePath));
+  return path.dirname(environmentRoot) ===
+    path.resolve(resolveWorktreesRoot(args.dataDir))
+    ? environmentRoot
+    : null;
+}
+
+export function resolveFolderWorktreePaths(args: {
+  dataDir: string;
+  mainPath: string;
+  sourcePaths: readonly string[];
+}): string[] {
+  const environmentRoot = resolveManagedEnvironmentRoot({
+    dataDir: args.dataDir,
+    worktreePath: args.mainPath,
+  });
+  if (environmentRoot === null) {
+    throw new WorkspaceError(
+      "invalid_source_path",
+      `${args.mainPath} is not a worktree bb manages, so no folder worktrees can be made next to it`,
+    );
+  }
+  const taken = new Set([path.basename(args.mainPath)]);
+  return args.sourcePaths.map((sourcePath) => {
+    const derived = deriveRepoDirName(sourcePath);
+    const name = taken.has(derived)
+      ? `${derived.slice(0, MAX_REPO_DIR_NAME_BYTES - REPO_DIR_HASH_LENGTH - 1)}-${createHash(
+          "sha256",
+        )
+          .update(sourcePath, "utf8")
+          .digest("hex")
+          .slice(0, REPO_DIR_HASH_LENGTH)}`
+      : derived;
+    taken.add(name);
+    return path.join(environmentRoot, name);
+  });
 }

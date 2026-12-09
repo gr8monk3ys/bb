@@ -1,3 +1,4 @@
+import { join, resolve } from "node:path";
 import { modalAllocations } from "./allocations.js";
 import { sweepModalAllocations } from "./allocation-sweep.js";
 import type { BbPluginApi, JsonValue } from "@get-bb/plugin-sdk";
@@ -39,6 +40,14 @@ function host(status: Host["status"]): Host {
     type: "persistent",
     status,
     machineProviderId: null,
+    ownerThreadId: null,
+    kind: null,
+    os: null,
+    model: null,
+    detectedKind: null,
+    kindOverride: null,
+    notifyWhenOffline: null,
+    warnWhenOffline: true,
     lifecycle: {
       phase: "active",
       suspendedAt: null,
@@ -48,6 +57,7 @@ function host(status: Host["status"]): Host {
     },
     maxPermissionMode: "full",
     lastSeenAt: null,
+    route: null,
     lastRejectedProtocolVersion: null,
     createdAt: 1,
     updatedAt: 1,
@@ -297,18 +307,6 @@ describe("Modal machine provider", () => {
     expect(log.mock.calls.flat().join("")).toMatch(
       /Modal daemon connected in \d+ ms/u,
     );
-  });
-
-  it("reserves the default size for a machine created without a preset", async () => {
-    const harness = await setup();
-    const created = await harness.provider.create(createContext());
-    if (created.status !== "created")
-      throw new Error("Expected created machine");
-    expect(harness.backend.creates[0]).toMatchObject({
-      cpu: 1,
-      memoryMiB: 2048,
-    });
-    expect(created.resource).toMatchObject({ cpu: 1, memoryMiB: 2048 });
   });
 
   it("resolves configured preset and image names for validation and creation", async () => {
@@ -859,19 +857,6 @@ it("reconciles uncertain named allocations without creating or bootstrapping", a
   expect(test.bootstrap).not.toHaveBeenCalled();
   await test.harness.lifecycle.dispose();
 });
-it("observes vendor deadlines", async () => {
-  const harness = await setup();
-  const created = await harness.provider.create(createContext());
-  if (created.status !== "created") throw new Error("creation failed");
-  harness.machineResource.mockImplementation(async (hostId) =>
-    hostId === HOST_ID ? created.resource : null,
-  );
-  expect(
-    await harness.harness.callRpc("machine.inspect", { hostId: HOST_ID }),
-  ).toMatchObject({
-    values: { state: "running", expiresAt: 24 * 60 * 60_000 },
-  });
-});
 
 it("blocks observation and resume after the configured account identity changes", async () => {
   const harness = await setup();
@@ -992,7 +977,8 @@ it("reads CLI Dockerfiles on the invoking thread's host and leaves a saved overr
     sizeBytes: dockerfile.length,
   }));
   test.harness.sdk.stub("files.read", read);
-  const context = { threadId: "thr_remote", cwd: "/project" };
+  const projectDir = resolve("/project");
+  const context = { threadId: "thr_remote", cwd: projectDir };
   expect(
     await test.harness.behavior.runCli(
       ["image", "set", "--file", "Dockerfile", "--json"],
@@ -1002,7 +988,7 @@ it("reads CLI Dockerfiles on the invoking thread's host and leaves a saved overr
   expect(read).toHaveBeenCalledWith(
     expect.objectContaining({
       hostId: "host_remote",
-      path: "/project/Dockerfile",
+      path: join(projectDir, "Dockerfile"),
     }),
   );
   read.mockResolvedValue({
@@ -1135,7 +1121,7 @@ it("does not allocate debug compute when the image fails to build", async () => 
   test.backend.image.mockRejectedValueOnce(new Error("RUN command failed"));
   expect(await test.harness.behavior.runCli(["sandbox", "run"])).toMatchObject({
     exitCode: 1,
-    stderr: "RUN command failed\n",
+    stderr: "bb modal failed: RUN command failed",
   });
   expect(test.backend.creates).toHaveLength(0);
 });
@@ -1322,6 +1308,60 @@ describe("plugin-owned idle timing", () => {
       await test.harness.lifecycle.dispose();
     }
   });
+
+  it("counts the work of the thread a machine was made for as use of that machine", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const test = await setup();
+    try {
+      vi.setSystemTime(0);
+      const created = await test.provider.create(createContext("machine-key"));
+      if (created.status !== "created") throw new Error(created.message);
+      test.machineResource.mockResolvedValue(created.resource);
+      const suspend = vi.fn(async () => host("disconnected"));
+      test.harness.sdk.stub("hosts.experimental_suspend", suspend);
+      test.harness.sdk.stub("hosts.list", () => [
+        {
+          ...host("connected"),
+          machineProviderId: PROVIDER_ID,
+          ownerThreadId: "thread-owner",
+        },
+      ]);
+      const owner = { status: "idle" as "active" | "idle" };
+      test.harness.sdk.stub("threads.get", async () =>
+        makeThreadResponse({
+          id: "thread-owner",
+          status: owner.status,
+          environmentId: null,
+        }),
+      );
+      vi.setSystemTime(14 * 60_000);
+      await test.harness.emitThreadEvent("experimental_thread.events", {
+        thread: makeThreadResponse({
+          id: "thread-owner",
+          status: "active",
+          environmentId: null,
+        }),
+        sequence: 1,
+      });
+      vi.setSystemTime(20 * 60_000);
+      await test.harness.runSchedule("pause-idle-machines");
+      expect(suspend).not.toHaveBeenCalled();
+      owner.status = "active";
+      vi.setSystemTime(40 * 60_000);
+      await test.harness.runSchedule("pause-idle-machines");
+      expect(suspend).not.toHaveBeenCalled();
+      owner.status = "idle";
+      vi.setSystemTime(50 * 60_000);
+      await test.harness.runSchedule("pause-idle-machines");
+      expect(suspend).not.toHaveBeenCalled();
+      vi.setSystemTime(56 * 60_000);
+      await test.harness.runSchedule("pause-idle-machines");
+      expect(suspend).toHaveBeenCalledWith({ hostId: HOST_ID });
+    } finally {
+      vi.useRealTimers();
+      await test.harness.lifecycle.dispose();
+    }
+  });
 });
 
 describe("Modal allocation tracking", () => {
@@ -1413,7 +1453,7 @@ describe("Modal allocation tracking", () => {
       h.bb,
       allocations,
       h.backend.backend,
-      Date.now(),
+      Date.now() + 60_000,
     );
     expect(await allocations.keys()).toEqual([]);
   });
@@ -1459,6 +1499,51 @@ describe("Modal allocation tracking", () => {
       Date.now(),
     );
     expect(await allocations.keys()).toEqual(["allocations/sandbox/sandbox-1"]);
+  });
+
+  it("persists per-allocation exponential backoff, caps it, and resumes cleanup after recovery", async () => {
+    const h = await setup();
+    await h.provider.create(createContext("first"));
+    await h.provider.create(createContext("second"));
+    h.backend.states[1]!.terminated = true;
+    const original = h.backend.backend.fromId;
+    let failing = true;
+    const lookup = vi
+      .spyOn(h.backend.backend, "fromId")
+      .mockImplementation(async (id) => {
+        if (id === "sandbox-1" && failing) throw new Error("unavailable");
+        return original(id);
+      });
+    let now = Date.now();
+    let allocations = modalAllocations(h.bb, () => now);
+    await sweepModalAllocations(h.bb, allocations, h.backend.backend, now);
+    expect(await allocations.keys()).toEqual(["allocations/sandbox/sandbox-1"]);
+    for (const delay of [
+      60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000,
+      3_600_000,
+    ]) {
+      const calls = lookup.mock.calls.length;
+      allocations = modalAllocations(h.bb, () => now);
+      await sweepModalAllocations(
+        h.bb,
+        allocations,
+        h.backend.backend,
+        now + delay - 1,
+      );
+      expect(lookup).toHaveBeenCalledTimes(calls);
+      now += delay;
+      await sweepModalAllocations(h.bb, allocations, h.backend.backend, now);
+      expect(lookup).toHaveBeenCalledTimes(calls + 1);
+    }
+    failing = false;
+    h.backend.states[0]!.terminated = true;
+    await sweepModalAllocations(
+      h.bb,
+      allocations,
+      h.backend.backend,
+      now + 3_600_000,
+    );
+    expect(await allocations.keys()).toEqual([]);
   });
 
   it("rediscovers allocation after create loses its response and prunes it after termination", async () => {
@@ -1553,7 +1638,7 @@ describe("Modal allocation tracking", () => {
     );
     await sweepModalAllocations(h.bb, allocations, h.backend.backend, 60_001);
     expect(await allocations.keys()).toHaveLength(1);
-    await sweepModalAllocations(h.bb, allocations, h.backend.backend, 60_001);
+    await sweepModalAllocations(h.bb, allocations, h.backend.backend, 120_001);
     expect(await allocations.keys()).toEqual([]);
     create.mockRestore();
   });

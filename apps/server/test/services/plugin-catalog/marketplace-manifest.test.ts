@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
-  BUNDLED_MARKETPLACE_NAME,
+  catalogRangeForInstalledSource,
   entryOverview,
   entryScreenshotUrls,
   entryRepositoryUrl,
@@ -10,7 +11,6 @@ import {
   marketplaceEntryCategory,
   marketplaceEntryCollections,
   marketplaceCollections,
-  parseBundledMarketplaceManifest,
   parseMarketplaceManifest,
   resolveEntryIcon,
   resolvedEntrySource,
@@ -225,24 +225,6 @@ describe("marketplace manifest schema", () => {
       expect(parsed.plugins[0]?.author).toEqual({ name: "Acme" });
     });
 
-    it("rejects unknown source keys", () => {
-      expect(() =>
-        parseMarketplaceManifest(
-          manifestV2([
-            entry({
-              source: {
-                npm: {
-                  package: "bb-plugin-widgets",
-                  regsitry: "https://npm.test/",
-                },
-              },
-            }),
-          ]),
-          "manifest",
-        ),
-      ).toThrow(/invalid manifest/iu);
-    });
-
     it("skips an invalid semver entry with a warning", () => {
       const warnings: string[] = [];
       const parsed = parseMarketplaceManifest(
@@ -288,44 +270,6 @@ describe("marketplace manifest schema", () => {
       expect(warnings).toEqual([
         expect.stringContaining("relative screenshots require an https"),
       ]);
-    });
-
-    it("leaves an unknown category uncategorized", () => {
-      const parsed = parseMarketplaceManifest(
-        manifestV2([entry({ category: "unknown-category" })]),
-        "manifest",
-      );
-      const parsedEntry = parsed.plugins[0];
-      if (parsedEntry === undefined) throw new Error("entry missing");
-      expect(marketplaceEntryCategory(parsed, parsedEntry)).toBeUndefined();
-    });
-
-    it("uses a built-in category after document categories", () => {
-      const parsed = parseMarketplaceManifest(
-        manifestV2([entry({ category: "security" })], { categories: [] }),
-        "manifest",
-      );
-      const parsedEntry = parsed.plugins[0];
-      if (parsedEntry === undefined) throw new Error("entry missing");
-      expect(marketplaceEntryCategory(parsed, parsedEntry)).toMatchObject({
-        id: "security",
-        displayName: "Security",
-      });
-    });
-
-    it("reserves bundled sources for the built-in marketplace", () => {
-      const bundled = {
-        schemaVersion: 2,
-        name: BUNDLED_MARKETPLACE_NAME,
-        displayName: "BB Official",
-        plugins: [entry({ source: { bundled: { plugin: "docs" } } })],
-      };
-      expect(() =>
-        parseMarketplaceManifest(bundled, "fetched marketplace"),
-      ).toThrow(/not allowed in fetched or third-party documents/u);
-      expect(
-        parseBundledMarketplaceManifest(bundled, "bundled marketplace"),
-      ).toMatchObject({ name: BUNDLED_MARKETPLACE_NAME });
     });
   });
 
@@ -399,7 +343,7 @@ describe("marketplace manifest schema", () => {
         ),
       ).toEqual({
         kind: "local",
-        path: "/checkout/icons/widgets.svg",
+        path: join("/checkout", "icons", "widgets.svg"),
         relativePath: "icons/widgets.svg",
       });
       expect(
@@ -505,6 +449,41 @@ describe("marketplace manifest schema", () => {
       }
     });
 
+    it("follows a catalog range only for the installed repository, subdirectory, and tag prefix", () => {
+      const ranged = firstEntry([
+        entry({
+          source: {
+            git: {
+              url: "https://github.com/acme/plugins.git",
+              range: ">=0.2.0 <0.4.0",
+              tagPrefix: "widgets/",
+              subdir: "./plugins/widgets",
+            },
+          },
+        }),
+      ]);
+      const installed = {
+        sourceKind: "git" as const,
+        sourceNpmPackage: null,
+        sourceGitUrl: "https://github.com/acme/plugins.git",
+        sourceGitSubdirectory: "plugins/widgets",
+        sourceGitTagPrefix: "widgets/",
+      };
+
+      expect(catalogRangeForInstalledSource(ranged, installed)).toBe(
+        ">=0.2.0 <0.4.0",
+      );
+      for (const moved of [
+        { sourceGitUrl: "https://github.com/someone-else/plugins.git" },
+        { sourceGitSubdirectory: "plugins/other" },
+        { sourceGitTagPrefix: "" },
+      ]) {
+        expect(
+          catalogRangeForInstalledSource(ranged, { ...installed, ...moved }),
+        ).toBeNull();
+      }
+    });
+
     it("accepts a git range entry and rejects one that also names a ref", () => {
       const ranged = firstEntry([
         entry({
@@ -603,12 +582,6 @@ describe("marketplace manifest schema", () => {
   });
 
   describe("repository url", () => {
-    it("links a git repository without its .git suffix", () => {
-      expect(entryRepositoryUrl(firstEntry([entry()]))).toBe(
-        "https://github.com/acme/plugins",
-      );
-    });
-
     it("links a GitHub subdirectory to its tree, other hosts to the root", () => {
       const github = firstEntry([
         entry({

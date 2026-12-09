@@ -228,6 +228,14 @@ describe("CLI boundaries", () => {
     expect(top.exitCode).toBe(0);
     expect(top.stdout).toContain("bb browser-automation open");
     expect(top.stdout).toContain("bb browser-automation screenshot");
+    expect(top.stdout).toContain(
+      "run, pages, and screenshot renew expiry to 30 minutes",
+    );
+    expect(top.stdout).toContain("capped at 8 hours from creation");
+    expect(top.stdout).toContain(
+      "non-renewable control lease/connection deadline",
+    );
+    expect(top.stdout).toContain("list and live preview do not renew expiry");
 
     const runHelp = await invoke(["run", "--help"]);
     expect(runHelp.exitCode).toBe(0);
@@ -283,5 +291,29 @@ describe("CLI boundaries", () => {
     expect(browserCliFailure(new Error("host unreachable"))).toMatchObject({
       code: "command_failed",
     });
+  });
+
+  it("classifies session-loss and cancellation errors with recovery hints", () => {
+    for (const message of [
+      "Session stopped or expired; open a new session",
+      "Session does not belong to this thread",
+      "Session stopped, expired, or worker restarted; open a new session",
+      "Session expired; open a new session",
+      "Browser session stopped; open a new session",
+    ]) {
+      const failure = browserCliFailure(new Error(message));
+      expect(failure.code).toBe("session_unavailable");
+      expect(failure.message).toBe(message);
+      expect(failure.hint).toContain("bb browser-automation open");
+    }
+
+    const cancelled = browserCliFailure(
+      new Error("Browser work cancelled or timed out"),
+    );
+    expect(cancelled.code).toBe("session_unavailable");
+    expect(cancelled.message).toBe("Browser work cancelled or timed out");
+    expect(cancelled.hint).toContain("bb browser-automation open");
+    expect(cancelled.hint).toContain("--timeout");
+    expect(cancelled.hint).toContain("120");
   });
 });

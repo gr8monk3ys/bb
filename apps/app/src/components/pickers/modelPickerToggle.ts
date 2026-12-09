@@ -4,9 +4,8 @@ export interface ModelPickerScope {
   disabled: boolean;
   isFocusedPane: boolean;
   isSplitPane: boolean;
-  isPrimaryComposer: boolean;
+  isActiveComposer: boolean;
   caretInThisComposer: boolean;
-  caretInOtherComposerOfPane: boolean;
   editableOutsideComposer: boolean;
 }
 
@@ -18,12 +17,9 @@ export function ownsModelPickerToggleChord(
   input: ModelPickerToggleInput,
 ): boolean {
   if (input.disabled) return false;
-  if (!input.isFocusedPane) return false;
-  if (input.open) return true;
-  if (input.caretInThisComposer) return true;
-  if (input.caretInOtherComposerOfPane) return false;
-  if (!input.isSplitPane) return false;
-  return input.isPrimaryComposer;
+  if (input.open) return input.isFocusedPane;
+  if (!input.isSplitPane && !input.caretInThisComposer) return false;
+  return input.isActiveComposer;
 }
 
 export function ownsModelPickerCycleChord(

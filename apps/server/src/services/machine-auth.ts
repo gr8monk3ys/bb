@@ -1,14 +1,13 @@
-import { and, eq, inArray, isNotNull, lt, ne } from "drizzle-orm";
-import { sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
 import { betterAuth } from "better-auth";
 import { apiKey } from "@better-auth/api-key";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
 import {
-  authAccounts,
   authApiKeys,
-  authSessions,
   authUsers,
-  authVerifications,
+  deleteExpiredAuthApiKeys,
+  disableEnabledAuthApiKeysForHost,
+  insertAuthUserIfMissing,
   type DbConnection,
 } from "@bb/db";
 import { readOrCreateSecretFile } from "@bb/secret-storage";
@@ -20,16 +19,15 @@ const AUTH_SECRET_FILE_NAME = "auth-secret";
 export const DAEMON_ENROLL_CONFIG_ID = "daemon-enroll";
 export const DAEMON_HOST_CONFIG_ID = "daemon-host";
 const ENROLL_KEY_TTL_SECONDS = 60 * 15;
+const DAEMON_KEY_CACHE_TTL_MS = 30_000;
+const DAEMON_KEY_CACHE_MAX_ENTRIES = 1024;
 const MACHINE_AUTH_SYSTEM_USER_ID = "bb-machine-auth-system-user";
 const MACHINE_AUTH_SYSTEM_USER_EMAIL = "machine-auth@bb.internal";
 const MACHINE_AUTH_SYSTEM_USER_NAME = "Machine Auth System";
 
 const machineAuthSchema = {
-  account: authAccounts,
   apikey: authApiKeys,
-  session: authSessions,
   user: authUsers,
-  verification: authVerifications,
 };
 
 const currentMachineCredentialMetadataSchema = z
@@ -127,6 +125,8 @@ interface ApiKeyVerificationArgs {
 interface ApiKeyVerificationResult {
   keyId: string;
   metadata: MachineCredentialMetadata;
+  expiresAtMs: number | null;
+  cacheable: boolean;
 }
 
 function parseCredentialMetadata(
@@ -156,6 +156,7 @@ export async function createMachineAuthService(
       provider: "sqlite",
       schema: machineAuthSchema,
     }),
+    advanced: { database: { validateSchema: false } },
     plugins: [
       apiKey([
         {
@@ -181,22 +182,28 @@ export async function createMachineAuthService(
 
   let readyPromise: Promise<void> | null = null;
   const hostOperations = new Map<string, Promise<unknown>>();
+  const daemonKeyCache = new Map<
+    string,
+    { result: ApiKeyVerificationResult; validUntilMs: number }
+  >();
+  const pendingDaemonVerifications = new Set<Set<string>>();
+
+  function invalidateDaemonHostKeys(hostId: string): void {
+    for (const invalidatedHosts of pendingDaemonVerifications) {
+      invalidatedHosts.add(hostId);
+    }
+    for (const [key, entry] of daemonKeyCache) {
+      if (entry.result.metadata.hostId === hostId) daemonKeyCache.delete(key);
+    }
+  }
 
   async function ensureSystemUser(): Promise<void> {
-    const now = new Date();
-    await args.db
-      .insert(authUsers)
-      .values({
-        id: MACHINE_AUTH_SYSTEM_USER_ID,
-        name: MACHINE_AUTH_SYSTEM_USER_NAME,
-        email: MACHINE_AUTH_SYSTEM_USER_EMAIL,
-        emailVerified: true,
-        image: null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoNothing()
-      .run();
+    insertAuthUserIfMissing(args.db, {
+      id: MACHINE_AUTH_SYSTEM_USER_ID,
+      name: MACHINE_AUTH_SYSTEM_USER_NAME,
+      email: MACHINE_AUTH_SYSTEM_USER_EMAIL,
+      now: new Date(),
+    });
   }
 
   async function ensureReady(): Promise<void> {
@@ -222,7 +229,7 @@ export async function createMachineAuthService(
       },
     });
 
-    if (!result.valid || !result.key) {
+    if (!result.valid || !result.key || !result.key.enabled) {
       return null;
     }
 
@@ -238,6 +245,12 @@ export async function createMachineAuthService(
     return {
       keyId: result.key.id,
       metadata,
+      expiresAtMs: result.key.expiresAt?.getTime() ?? null,
+      cacheable:
+        result.key.rateLimitEnabled === false &&
+        result.key.remaining === null &&
+        result.key.refillAmount === null &&
+        result.key.refillInterval === null,
     };
   }
 
@@ -267,40 +280,21 @@ export async function createMachineAuthService(
     preserveKeyId?: string,
   ): Promise<void> {
     await ensureReady();
-    await args.db
-      .update(authApiKeys)
-      .set({
-        enabled: false,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(authApiKeys.configId, configId),
-          eq(authApiKeys.enabled, true),
-          preserveKeyId === undefined
-            ? undefined
-            : ne(authApiKeys.id, preserveKeyId),
-          sql`json_extract(${authApiKeys.metadata}, '$.hostId') = ${hostId}`,
-        ),
-      )
-      .run();
+    if (configId === DAEMON_HOST_CONFIG_ID) invalidateDaemonHostKeys(hostId);
+    disableEnabledAuthApiKeysForHost(args.db, {
+      configId,
+      hostId,
+      preserveKeyId: preserveKeyId ?? null,
+      updatedAt: new Date(),
+    });
   }
 
   async function pruneExpiredKeys(): Promise<void> {
     await ensureReady();
-    await args.db
-      .delete(authApiKeys)
-      .where(
-        and(
-          inArray(authApiKeys.configId, [
-            DAEMON_ENROLL_CONFIG_ID,
-            DAEMON_HOST_CONFIG_ID,
-          ]),
-          isNotNull(authApiKeys.expiresAt),
-          lt(authApiKeys.expiresAt, new Date()),
-        ),
-      )
-      .run();
+    deleteExpiredAuthApiKeys(args.db, {
+      configIds: [DAEMON_ENROLL_CONFIG_ID, DAEMON_HOST_CONFIG_ID],
+      now: new Date(),
+    });
   }
 
   return {
@@ -396,10 +390,50 @@ export async function createMachineAuthService(
     async verifyDaemonHostKey(
       token: string,
     ): Promise<VerifyMachineKeyResult | null> {
-      return verifyKey({
-        configId: DAEMON_HOST_CONFIG_ID,
-        token,
-      });
+      const cacheKey = createHash("sha256").update(token).digest("hex");
+      const startedAt = Date.now();
+      const cached = daemonKeyCache.get(cacheKey);
+      if (cached && startedAt < cached.validUntilMs) {
+        daemonKeyCache.delete(cacheKey);
+        daemonKeyCache.set(cacheKey, cached);
+        return {
+          keyId: cached.result.keyId,
+          metadata: { ...cached.result.metadata },
+        };
+      }
+      daemonKeyCache.delete(cacheKey);
+
+      const invalidatedHosts = new Set<string>();
+      pendingDaemonVerifications.add(invalidatedHosts);
+      try {
+        const result = await verifyKey({
+          configId: DAEMON_HOST_CONFIG_ID,
+          token,
+        });
+        if (
+          !result ||
+          invalidatedHosts.has(result.metadata.hostId) ||
+          (result.expiresAtMs !== null && Date.now() >= result.expiresAtMs)
+        ) {
+          return null;
+        }
+
+        const validUntilMs = Math.min(
+          startedAt + DAEMON_KEY_CACHE_TTL_MS,
+          result.expiresAtMs ?? Infinity,
+        );
+        if (result.cacheable && Date.now() < validUntilMs) {
+          daemonKeyCache.delete(cacheKey);
+          daemonKeyCache.set(cacheKey, { result, validUntilMs });
+          while (daemonKeyCache.size > DAEMON_KEY_CACHE_MAX_ENTRIES) {
+            const oldest = daemonKeyCache.keys().next();
+            if (!oldest.done) daemonKeyCache.delete(oldest.value);
+          }
+        }
+        return { keyId: result.keyId, metadata: { ...result.metadata } };
+      } finally {
+        pendingDaemonVerifications.delete(invalidatedHosts);
+      }
     },
   };
 }

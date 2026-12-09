@@ -1,5 +1,11 @@
-import { Fragment, useRef, useState } from "react";
-import type { KeyboardEvent, MouseEvent, ReactNode } from "react";
+import {
+  Fragment,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import {
   assertNever,
   durationToCompactString,
@@ -7,37 +13,33 @@ import {
   type TimelineTitle,
   type TimelineTitleAction,
   type TimelineTitleDecoration,
-  type TimelineTitleLink,
   type TimelineTitleSegment,
   type TimelineTitleSegmentAccent,
   type TimelineTitleTone,
 } from "@bb/thread-view";
 import { cn } from "@bb/shared-ui/lib/utils";
 import { Icon } from "@bb/shared-ui/icon";
-import { DiffStatsTally } from "@/components/ui/diff-stats-tally.js";
+import { DiffStatsTally } from "@bb/shared-ui/diff-stats-tally";
 import { RouteAnchor } from "@/components/ui/app-route-anchor.js";
 import { LiveDurationText } from "./LiveDurationText.js";
 import {
   ThreadTitleMentions,
   useResolveThreadTitle,
+  useThreadRoutePath,
 } from "@/components/thread/ThreadTitleMentions";
 import {
   ConversationMessageOverflowToggle,
   useIsOverflowing,
 } from "./conversation-message-overflow.js";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 export type TimelineTitleActionResolver = (
   action: TimelineTitleAction,
 ) => (() => void) | null;
 
-export type TimelineTitleLinkResolver = (
-  link: TimelineTitleLink,
-) => string | null;
-
 interface TimelineTitleViewProps {
   title: TimelineTitle;
   onTitleAction?: TimelineTitleActionResolver;
-  resolveSegmentLinkHref?: TimelineTitleLinkResolver;
   wrap?: boolean;
 }
 
@@ -47,6 +49,8 @@ function emToneClass(tone: TimelineTitleTone): string {
       return "font-medium text-foreground opacity-70";
     case "summary":
       return "text-subtle-foreground";
+    case "warning":
+      return "font-medium text-foreground";
     default:
       return assertNever(tone);
   }
@@ -74,6 +78,8 @@ function plainToneClass(tone: TimelineTitleTone): string {
       return "text-muted-foreground";
     case "summary":
       return "text-subtle-foreground";
+    case "warning":
+      return "text-foreground";
     default:
       return assertNever(tone);
   }
@@ -157,7 +163,7 @@ function renderSegment(
           event.stopPropagation();
         }}
         onKeyDown={(event: KeyboardEvent<HTMLAnchorElement>) => {
-          if (event.key === "Enter" || event.key === " ") {
+          if (isNonImeKey(event, "Enter") || event.key === " ") {
             event.stopPropagation();
           }
         }}
@@ -183,7 +189,7 @@ function renderSegment(
           onClick();
         }}
         onKeyDown={(event: KeyboardEvent<HTMLSpanElement>) => {
-          if (event.key === "Enter" || event.key === " ") {
+          if (isNonImeKey(event, "Enter") || event.key === " ") {
             event.preventDefault();
             event.stopPropagation();
             onClick();
@@ -303,7 +309,7 @@ function renderDecoration(
       return (
         <span
           key={index}
-          className="inline-flex shrink-0 items-center"
+          className="inline-flex shrink-0 items-center self-center align-middle"
           title={decoration.hint}
         >
           <Icon
@@ -322,12 +328,12 @@ function renderDecoration(
 export function TimelineTitleView({
   title,
   onTitleAction,
-  resolveSegmentLinkHref,
   wrap = false,
 }: TimelineTitleViewProps) {
   const onClick =
     title.action && onTitleAction ? onTitleAction(title.action) : null;
   const resolveTitle = useResolveThreadTitle();
+  const threadRoutePath = useThreadRoutePath();
   const plainTitle = title.segments.some((segment) => segment.link)
     ? resolveTitle(title.plain)
     : title.plain;
@@ -343,10 +349,9 @@ export function TimelineTitleView({
       title={plainTitle}
     >
       {title.segments.map((segment, index) => {
-        const linkHref =
-          segment.link && resolveSegmentLinkHref
-            ? resolveSegmentLinkHref(segment.link)
-            : null;
+        const linkHref = segment.link
+          ? threadRoutePath(segment.link.threadId, undefined, null)
+          : null;
         return (
           <Fragment key={`segment-${index}`}>
             {index > 0 ? " " : null}
@@ -374,6 +379,7 @@ export function ExpandableTimelineTitle(props: TimelineTitleViewProps) {
   const ref = useRef<HTMLSpanElement>(null);
   const [expanded, setExpanded] = useState(false);
   const overflowing = useIsOverflowing({
+    axis: "vertical",
     elementRef: ref,
     enabled: !expanded,
     measurementKey: props.title.plain,

@@ -1,29 +1,109 @@
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  commandOutput,
   compareVersions,
-  formatCommand,
+  downloadedInstallerCommand,
   installationVerification,
   npmGlobalInstallSource,
+  probeNpmGlobalPackage,
   readCliVersion,
+  resolveExecutablePath,
   versionFrom,
 } from "./provider-maintenance-kit.js";
 
+afterEach(() => vi.unstubAllEnvs());
+
 describe("provider maintenance kit", () => {
+  it("reads a CLI version through a native launcher after closing stdin", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "bb cli version é-"));
+    try {
+      const script = path.join(dir, "version.cjs");
+      await writeFile(
+        script,
+        'require("node:fs").readFileSync(0); console.log("tool 1.2.3");',
+      );
+      const executable = path.join(
+        dir,
+        process.platform === "win32" ? "version.cmd" : "version",
+      );
+      await writeFile(
+        executable,
+        process.platform === "win32"
+          ? `@echo off\r\n"${process.execPath}" "%~dp0version.cjs" %*\r\n`
+          : `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' '${script.replaceAll("'", "'\\''")}' "$@"\n`,
+        { mode: 0o755 },
+      );
+      expect(await readCliVersion(executable, process.env)).toBe("1.2.3");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   it.skipIf(process.platform === "win32")(
-    "reads the version of a CLI that keeps reading stdin until EOF",
+    "probes with the bridge's own env when a caller passes none",
     async () => {
-      const dir = await mkdtemp(path.join(tmpdir(), "bb-cli-version-"));
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-cli-probe-env-"));
       try {
-        const executable = path.join(dir, "stdio-server-cli");
+        const executable = path.join(dir, "probe-cli");
         await writeFile(
           executable,
-          '#!/bin/sh\ncat >/dev/null\necho "tool 1.2.3"\n',
+          '#!/bin/sh\necho "probe-cli $PROBE_CLI_VERSION ${PROBE_CLI_MARKER:-unset}"\n',
+          { mode: 0o755 },
         );
         await chmod(executable, 0o755);
-        expect(await readCliVersion(executable)).toBe("1.2.3");
+        vi.stubEnv("PATH", `${dir}${path.delimiter}${process.env.PATH ?? ""}`);
+        vi.stubEnv("PROBE_CLI_VERSION", "4.5.6");
+        vi.stubEnv("PROBE_CLI_MARKER", "inherited");
+
+        expect(await resolveExecutablePath("probe-cli")).toBe(executable);
+        expect(await readCliVersion("probe-cli")).toBe("4.5.6");
+        expect(await commandOutput("probe-cli", [])).toBe(
+          "probe-cli 4.5.6 inherited",
+        );
+        expect(
+          await commandOutput("probe-cli", [], {
+            ...process.env,
+            PROBE_CLI_MARKER: "explicit",
+          }),
+        ).toBe("probe-cli 4.5.6 explicit");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "reads npm's JSON when npm prints warnings to stderr",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-npm-warnings-"));
+      try {
+        const executable = path.join(dir, "npm");
+        await writeFile(
+          executable,
+          [
+            "#!/bin/sh",
+            `echo 'npm warn Unknown user config "clang". [see npm help npmrc]' >&2`,
+            `if [ "$1" = prefix ]; then echo '${dir}'; exit 0; fi`,
+            `echo '{"dependencies":{"@scope/tool":{"version":"1.2.3"}}}'`,
+            "",
+          ].join("\n"),
+          { mode: 0o755 },
+        );
+        await chmod(executable, 0o755);
+
+        expect(
+          await probeNpmGlobalPackage("@scope/tool", {
+            ...process.env,
+            PATH: `${dir}${path.delimiter}${process.env.PATH ?? ""}`,
+          }),
+        ).toEqual({
+          npmBin: path.join(dir, "bin"),
+          npmGlobalPackageVersion: "1.2.3",
+        });
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -124,19 +204,10 @@ describe("provider maintenance kit", () => {
         `#!/bin/sh\necho "codex ${version}"${redirect}\n`,
       );
       await chmod(executable, 0o755);
-      expect(await readCliVersion(executable)).toBeNull();
+      expect(await readCliVersion(executable, process.env)).toBeNull();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
-  });
-
-  it("quotes only the arguments a shell would mangle", () => {
-    expect(
-      formatCommand("npm", ["install", "-g", "@openai/codex@latest"]),
-    ).toBe("npm install -g @openai/codex@latest");
-    expect(formatCommand("sh", ["-c", "echo 'hi' && ls"])).toBe(
-      "sh -c 'echo '\\''hi'\\'' && ls'",
-    );
   });
 
   it("attributes an executable inside npm's global bin to npm", () => {
@@ -186,5 +257,35 @@ describe("provider maintenance kit", () => {
         "install",
       ),
     ).toEqual({ kind: "installed" });
+  });
+
+  it("runs a PowerShell installer on Windows only when one is published", () => {
+    expect(
+      downloadedInstallerCommand("https://example.test/install.sh", {
+        platform: "win32",
+        powershellUrl: "https://example.test/install.ps1",
+      }),
+    ).toEqual({
+      command: "powershell.exe",
+      args: [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "irm https://example.test/install.ps1 | iex",
+      ],
+      displayCommand: "irm https://example.test/install.ps1 | iex",
+    });
+    expect(
+      downloadedInstallerCommand("https://example.test/install.sh", {
+        platform: "linux",
+        powershellUrl: "https://example.test/install.ps1",
+      }).command,
+    ).toBe("sh");
+    expect(
+      downloadedInstallerCommand("https://example.test/install.sh", {
+        platform: "win32",
+      }).command,
+    ).toBe("sh");
   });
 });

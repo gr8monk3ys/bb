@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { recordStatementExecutions } from "../../helpers/statement-executions.js";
 import { THREAD_CONTEXT_CLEAR_OPERATION } from "@bb/domain";
 import {
   advanceThreadPruning,
@@ -38,27 +39,7 @@ function expectCachedEqualsCold(
 }
 
 function captureStatementSql(db: TestThread["db"], run: () => void): string[] {
-  const captured: string[] = [];
-  const raw = db.$client;
-  const originalPrepare = raw.prepare.bind(raw);
-  Object.defineProperty(raw, "prepare", {
-    configurable: true,
-    writable: true,
-    value: (source: string) => {
-      captured.push(source);
-      return originalPrepare(source);
-    },
-  });
-  try {
-    run();
-  } finally {
-    Object.defineProperty(raw, "prepare", {
-      configurable: true,
-      writable: true,
-      value: originalPrepare,
-    });
-  }
-  return captured;
+  return recordStatementExecutions(db.$client, run).map(({ sql }) => sql);
 }
 
 function turnStarted(turnId: string): RowSpec {
@@ -126,6 +107,18 @@ function reasoningDelta(turnId: string): RowSpec {
 }
 
 describe("timeline grouping context cache", () => {
+  it("associates accepted requests with their turns", () => {
+    withTestThread((testThread) => {
+      const maxSeq = appendRows(testThread, [
+        turnStarted("turn-1"),
+        userRequest("request-2"),
+        accepted("request-2", "turn-2"),
+      ]);
+      const context = expectCachedEqualsCold(testThread, maxSeq);
+      expect([...context.acceptedTurnIds]).toEqual([["request-2", "turn-2"]]);
+    });
+  });
+
   it("reuses the context across appended deltas and root tool-call rows without re-reading it", () => {
     withTestThread((testThread) => {
       appendRows(testThread, [
@@ -140,7 +133,6 @@ describe("timeline grouping context cache", () => {
         testThread,
         appendRows(testThread, [child("call-1", 2)]),
       );
-      expect(warm.orderingBoundarySequence).toBe(6);
 
       const maxSeq = appendRows(testThread, [
         delta("turn-1", "Hello"),
@@ -153,64 +145,27 @@ describe("timeline grouping context cache", () => {
         expect(expectCachedEqualsCold(testThread, maxSeq)).toBe(warm);
       });
       expect(statements).toEqual([
-        expect.stringContaining('"parent_tool_call_id" is not null'),
+        "PRAGMA data_version",
+        expect.stringContaining("LIMIT 1"),
       ]);
     });
   });
 
   it.each([
     {
-      name: "a user request arrives while a turn is still running",
-      seed: [turnStarted("turn-1")],
-      appended: [userRequest("request-1")],
-      before: null,
-      after: 3,
-    },
-    {
-      name: "an accepted steer claims the request for its turn",
-      seed: [
-        turnStarted("turn-1"),
-        userRequest("request-1"),
-        turnCompleted("turn-1"),
-      ],
+      name: "a request is accepted",
+      seed: [turnStarted("turn-1"), userRequest("request-1")],
       appended: [accepted("request-1", "turn-1")],
-      before: 2,
-      after: null,
     },
     {
-      name: "a late root turn/started admits a delegating parent",
-      seed: [
-        rootToolCall("call-1", "turn-2", "item/started"),
-        userRequest("request-1"),
-        child("call-1", 1),
-      ],
+      name: "a root turn starts",
+      seed: [turnStarted("turn-1"), turnCompleted("turn-1")],
       appended: [turnStarted("turn-2")],
-      before: null,
-      after: 2,
     },
     {
-      name: "a user request inside an open parent span",
-      seed: [
-        turnStarted("turn-1"),
-        rootToolCall("call-1", "turn-1", "item/started"),
-        child("call-1", 1),
-      ],
-      appended: [userRequest("request-1"), child("call-1", 2)],
-      before: null,
-      after: 5,
-    },
-    {
-      name: "a parented child extends a span past a user request",
-      seed: [
-        turnStarted("turn-1"),
-        rootToolCall("call-1", "turn-1", "item/started"),
-        child("call-1", 1),
-        turnCompleted("turn-1"),
-        userRequest("request-1"),
-      ],
-      appended: [child("call-1", 2)],
-      before: null,
-      after: 5,
+      name: "a root turn completes",
+      seed: [turnStarted("turn-1")],
+      appended: [turnCompleted("turn-1")],
     },
   ])("recomputes when $name", (testCase) => {
     withTestThread((testThread) => {
@@ -218,16 +173,12 @@ describe("timeline grouping context cache", () => {
         testThread,
         appendRows(testThread, testCase.seed),
       );
-      expect(warm.orderingBoundarySequence).toBe(testCase.before);
-
       const maxSeq = appendRows(testThread, [
         delta("turn-1", "before"),
         ...testCase.appended,
         delta("turn-1", "after"),
       ]);
-      expect(
-        expectCachedEqualsCold(testThread, maxSeq).orderingBoundarySequence,
-      ).toBe(testCase.after);
+      expect(expectCachedEqualsCold(testThread, maxSeq)).not.toEqual(warm);
     });
   });
 
@@ -244,7 +195,6 @@ describe("timeline grouping context cache", () => {
           turnStarted("turn-2"),
         ]),
       );
-      expect(warm.orderingBoundarySequence).toBe(3);
 
       const reusedMaxSeq = appendRows(testThread, [
         rootToolCall("call-1", "turn-2", "item/started"),
@@ -291,18 +241,17 @@ describe("timeline grouping context cache", () => {
           child("call-1", 1),
         ]);
         expect(
-          expectCachedEqualsCold(testThread, warmMaxSeq)
-            .orderingBoundarySequence,
-        ).toBe(4);
+          expectCachedEqualsCold(testThread, warmMaxSeq).clientRequests.size,
+        ).toBe(1);
 
-        remove(testThread, warmMaxSeq);
+        remove(testThread, warmMaxSeq - 1);
         const maxSeq = appendRows(testThread, [
           delta("turn-1", "replacement"),
           delta("turn-1", " text"),
         ]);
         expect(
-          expectCachedEqualsCold(testThread, maxSeq).orderingBoundarySequence,
-        ).toBeNull();
+          expectCachedEqualsCold(testThread, maxSeq).clientRequests.size,
+        ).toBe(0);
       });
     },
   );
@@ -320,18 +269,16 @@ describe("timeline grouping context cache", () => {
       );
       expect(expectCachedEqualsCold(testThread, olderMaxSeq)).toBe(latest);
 
-      expect(latest.orderingBoundarySequence).toBe(2);
+      expect(latest.acceptedTurnIds.size).toBe(0);
       const acceptedMaxSeq = appendRows(testThread, [
         accepted("request-1", "turn-1"),
       ]);
       expect(
-        expectCachedEqualsCold(testThread, acceptedMaxSeq)
-          .orderingBoundarySequence,
-      ).toBeNull();
+        expectCachedEqualsCold(testThread, acceptedMaxSeq).acceptedTurnIds.size,
+      ).toBe(1);
       expect(
-        expectCachedEqualsCold(testThread, olderMaxSeq)
-          .orderingBoundarySequence,
-      ).toBe(2);
+        expectCachedEqualsCold(testThread, olderMaxSeq).acceptedTurnIds.size,
+      ).toBe(0);
     });
   });
 
@@ -342,7 +289,7 @@ describe("timeline grouping context cache", () => {
     for (let seed = 1; seed <= SEEDS; seed += 1) {
       const random = createRandom(seed);
       withTestThread((testThread) => {
-        let previousBoundary: number | null = null;
+        let previousContext = "";
         for (let step = 0; step < 40; step += 1) {
           prunedRows += applyRandomStep(testThread, random, step);
           const latest = getLatestThreadSequence(testThread.db, {
@@ -364,9 +311,13 @@ describe("timeline grouping context cache", () => {
               sequenceStart,
             );
             comparisons += 1;
-            if (cached.orderingBoundarySequence !== previousBoundary) {
+            const serialized = JSON.stringify([
+              cached.turnBlocks,
+              [...cached.acceptedTurnIds],
+            ]);
+            if (serialized !== previousContext) {
               changedContexts += 1;
-              previousBoundary = cached.orderingBoundarySequence;
+              previousContext = serialized;
             }
           }
         }

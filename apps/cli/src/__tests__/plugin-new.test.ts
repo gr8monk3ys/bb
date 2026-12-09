@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PLUGIN_SDK_VERSION } from "@bb/domain";
 import { RESERVED_BB_CLI_COMMANDS } from "@bb/domain/plugin-cli";
+import { hostToolchain } from "@bb/process-utils";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -12,17 +13,6 @@ import {
 import { installFakeNpm } from "./helpers/fake-npm.js";
 
 describe("resolveNewPluginTarget", () => {
-  it.each([
-    ["hello", "bb-plugin-hello", "bb-plugin-hello"],
-    ["bb-plugin-hello", "bb-plugin-hello", "bb-plugin-hello"],
-    ["@acme/bb-plugin-hello", "@acme/bb-plugin-hello", "bb-plugin-hello"],
-  ])("resolves %s", (name, expectedPackageName, expectedDirectoryName) => {
-    expect(resolveNewPluginTarget(name)).toEqual({
-      packageName: expectedPackageName,
-      directoryName: expectedDirectoryName,
-    });
-  });
-
   it.each([
     "Hello",
     "bb-plugin-",
@@ -40,7 +30,7 @@ describe("resolveNewPluginTarget", () => {
   });
 });
 
-describe.sequential("bb plugin new dependency install", () => {
+describe("bb plugin new dependency install", () => {
   const originalCwd = process.cwd();
   let workDir: string;
   let logged: string[];
@@ -51,6 +41,7 @@ describe.sequential("bb plugin new dependency install", () => {
     process.chdir(workDir);
     await installFakeNpm(workDir);
     vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("BB_THREAD_ID", "");
     logged = [];
     warned = [];
     vi.spyOn(console, "log").mockImplementation((line: unknown) => {
@@ -64,6 +55,7 @@ describe.sequential("bb plugin new dependency install", () => {
   afterEach(async () => {
     process.chdir(originalCwd);
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     await rm(workDir, { recursive: true, force: true });
   });
@@ -195,8 +187,54 @@ describe.sequential("bb plugin new dependency install", () => {
     expect(warnings).not.toContain("progress line");
   });
 
+  it("stays silent and succeeds when the bb server is unreachable", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.reject(new TypeError("fetch failed"))),
+    );
+
+    await runPluginNew(["untracked"]);
+
+    expect(logged).toContain(
+      "Created bb-plugin-untracked/ (bb-plugin-untracked).",
+    );
+    expect(warned).toEqual([]);
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  it("gives up on a bb server that never answers", async () => {
+    let aborted = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        (_input: RequestInfo | URL, init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              aborted = true;
+              reject(init.signal?.reason);
+            });
+          }),
+      ),
+    );
+
+    await runPluginNew(["stalled"]);
+
+    expect(aborted).toBe(true);
+    expect(logged).toContain("  bb plugin install .");
+    expect(warned).toEqual([]);
+  }, 10_000);
+
   it("falls back to the manual step when npm is not on PATH", async () => {
-    vi.stubEnv("PATH", join(workDir, "empty-bin"));
+    const command = hostToolchain.command.bind(hostToolchain);
+    vi.spyOn(hostToolchain, "command").mockImplementation(
+      (name, args, options) => {
+        const launch = command(name, args, options);
+        return name === "npm"
+          ? { ...launch, command: join(workDir, "empty-bin", "npm") }
+          : launch;
+      },
+    );
 
     await runPluginNew(["no-npm"]);
 

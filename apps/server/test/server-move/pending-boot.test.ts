@@ -144,7 +144,13 @@ function rootDirOf(db: DbConnection, pluginId: string): string | undefined {
 }
 
 describe("imported server boot", () => {
-  it("applies fixups once to a real migrated database and keeps a move pending", async () => {
+  it("applies fixups once to a real migrated database and keeps a move pending", async ({
+    skip,
+  }) => {
+    skip(
+      process.platform === "win32",
+      "server moves only target macOS and Linux",
+    );
     const { dataDir, db, registrationPath } = await openImportedDataDir();
     try {
       await writeServerImportFile(dataDir, moveMarker());
@@ -288,7 +294,13 @@ describe("imported server boot", () => {
     }
   });
 
-  it("finishes a manual import at boot and removes the marker, even with the serverMove experiment off", async () => {
+  it("finishes a manual import at boot and removes the marker, even with the serverMove experiment off", async ({
+    skip,
+  }) => {
+    skip(
+      process.platform === "win32",
+      "server moves only target macOS and Linux",
+    );
     const { dataDir, db } = await openImportedDataDir();
     try {
       await writeFile(join(dataDir, "host-id"), "host-new\n");
@@ -317,7 +329,13 @@ describe("imported server boot", () => {
     }
   });
 
-  it("keeps a manual import pending until this machine enrolls, then swaps roles at a later boot", async () => {
+  it("keeps a manual import pending until this machine enrolls, then swaps roles at a later boot", async ({
+    skip,
+  }) => {
+    skip(
+      process.platform === "win32",
+      "server moves only target macOS and Linux",
+    );
     const { dataDir, db } = await openImportedDataDir();
     try {
       await writeServerImportFile(dataDir, manualMarker());
@@ -556,6 +574,7 @@ function sessionOpenRequest(hostId: string, hostName: string) {
       localApiPort: 38_888,
       protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
       activeThreads: [],
+      openThreadWork: [],
       loadedEnvironments: [],
     }),
   };
@@ -732,10 +751,12 @@ describe("pending server mode", () => {
 
       expect(await readJson(await pendingApp.request("/health"))).toEqual({
         ok: true,
+        serverId: expect.stringMatching(/^srv_/u),
         serverMove: { state: "pending", moveId: "move-1" },
       });
       expect(await readJson(await harness.app.request("/health"))).toEqual({
         ok: true,
+        serverId: expect.stringMatching(/^srv_/u),
       });
 
       const sessionOpen = await pendingApp.request("/internal/session/open", {
@@ -754,6 +775,7 @@ describe("pending server mode", () => {
           localApiPort: 38_888,
           protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
           activeThreads: [],
+          openThreadWork: [],
           loadedEnvironments: [],
         }),
       });
@@ -843,6 +865,7 @@ describe("pending server mode", () => {
 
       expect(await readJson(await pendingApp.request("/health"))).toEqual({
         ok: true,
+        serverId: expect.stringMatching(/^srv_/u),
         serverMove: { moveId: "move-1", state: "pending" },
       });
       await writeLastServerMoveFile(harness.config.dataDir, {
@@ -857,6 +880,7 @@ describe("pending server mode", () => {
       });
       expect(await readJson(await pendingApp.request("/health"))).toEqual({
         ok: true,
+        serverId: expect.stringMatching(/^srv_/u),
         serverMove: { moveId: "move-1", state: "activating" },
       });
 
@@ -865,6 +889,7 @@ describe("pending server mode", () => {
       });
       expect(await readJson(ready)).toEqual({
         ok: true,
+        serverId: expect.stringMatching(/^srv_/u),
         serverMove: { moveId: "move-1", state: "ready" },
       });
       expect(ready.headers.get("access-control-allow-origin")).toBe("*");
@@ -879,6 +904,7 @@ describe("pending server mode", () => {
       );
       expect(await readJson(await harness.app.request("/health"))).toEqual({
         ok: true,
+        serverId: expect.stringMatching(/^srv_/u),
       });
     }));
 });

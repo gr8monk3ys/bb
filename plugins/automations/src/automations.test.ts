@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   access,
   mkdtemp,
@@ -8,11 +9,21 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
-import type { PluginCliRegistration } from "@get-bb/plugin-sdk";
-import { describe, expect, it, vi } from "vitest";
+import {
+  experimental_BbHttpError,
+  type PluginCliRegistration,
+} from "@get-bb/plugin-sdk";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+  createFakePluginHost,
+  experimental_createDescendantPipe,
+  experimental_createProcessLifeline,
+  experimental_trackChildProcesses,
+  makeThreadResponse,
+} from "@get-bb/plugin-sdk/testing";
 import {
   claimAutomationScheduledRun,
   closeAutomationRun,
@@ -28,6 +39,7 @@ import {
   parseAutomationExecution,
   setAutomationEnabled,
   setAutomationRunThread,
+  AUTOMATION_QUICK_RETRY_LIMIT,
   AUTOMATION_RETRY_BASE_MS,
   type Db,
 } from "./data.js";
@@ -38,11 +50,10 @@ import {
   validateOnceDefinition,
 } from "./schedule-helpers.js";
 import {
-  bbBinaryCandidates,
+  createScriptRunScope,
   executeStoredScript,
   isWakeAgentSuppressed,
   mapScriptResultToRun,
-  scriptPathEnv,
 } from "./script-runner.js";
 import { executeScriptRun, reconcileRunningAutomationRuns } from "./run.js";
 import { createScriptWorkingDirectoryResolver } from "./working-directory.js";
@@ -50,6 +61,19 @@ import { sweepDueAutomations } from "./sweep.js";
 import { createAutomationService } from "./service.js";
 import { registerAutomationCli } from "./cli.js";
 import { automationScriptDir, scriptsRoot } from "./script-files.js";
+import plugin from "./server.js";
+import {
+  automationDetailResponseSchema,
+  automationRunListResponseSchema,
+  automationRunRpcResponseSchema,
+} from "./rpc-types.js";
+
+const BASH_SCRIPT_RUNS_ARE_POSIX_ONLY =
+  "script automations spawn `bash` by name, which Windows does not provide";
+
+function pastedShellArg(value: string): string {
+  return process.platform === "win32" ? `'${value}'` : value;
+}
 
 function createTestDb(): Db {
   const db = new Database(":memory:");
@@ -212,9 +236,8 @@ function createAutomationServiceBb() {
           ] as never,
       },
       threads: {
-        get: async () => {
-          throw new Error("not expected");
-        },
+        get: async ({ threadId }: { threadId: string }) =>
+          makeThreadResponse({ id: threadId }),
         send: async () => {
           throw new Error("not expected");
         },
@@ -222,6 +245,10 @@ function createAutomationServiceBb() {
           throw new Error("not expected");
         },
       },
+    },
+    server: {
+      loopbackBaseUrl: "http://127.0.0.1:38886",
+      experimental_dataDir: "/tmp/bb-data",
     },
     realtime: { publish: () => undefined },
     log: {
@@ -342,6 +369,7 @@ describe("data migrations", () => {
 describe("startup reconciliation", () => {
   function reconcileBb(threads: {
     get: (args: { threadId: string }) => Promise<unknown>;
+    queued?: (threadId: string) => unknown[];
   }) {
     const published: unknown[] = [];
     return {
@@ -354,6 +382,10 @@ describe("startup reconciliation", () => {
             },
             spawn: async () => {
               throw new Error("not expected");
+            },
+            queue: {
+              list: async ({ threadId }: { threadId?: string }) =>
+                threads.queued?.(threadId ?? "") ?? [],
             },
           },
         },
@@ -403,7 +435,11 @@ describe("startup reconciliation", () => {
         throw new Error("no thread should be asked about");
       },
     });
-    await reconcileRunningAutomationRuns(bb, db);
+    await reconcileRunningAutomationRuns(
+      bb,
+      db,
+      new Set([scriptRun.id, agentRun.id]),
+    );
     for (const run of [scriptRun, agentRun]) {
       const settled = listAutomationRuns(db, {
         automationId: run.automationId,
@@ -446,6 +482,11 @@ describe("startup reconciliation", () => {
         status: "running",
       },
       {
+        id: "auto_emptied",
+        thread: thread("thr_emptied", "pending"),
+        status: "skipped",
+      },
+      {
         id: "auto_archived",
         thread: thread("thr_archived", "idle", { archivedAt: 5 }),
         status: "skipped",
@@ -454,6 +495,7 @@ describe("startup reconciliation", () => {
       { id: "auto_unreachable", thread: "boom", status: "running" },
     ] as const;
     const threads = new Map<string, unknown>();
+    const runIds = new Map<string, string>();
     for (const testCase of cases) {
       const automation = createScheduledAutomation(db, 0, testCase.id);
       const run = createManualRun(db, {
@@ -463,19 +505,31 @@ describe("startup reconciliation", () => {
       }).run;
       const threadId = `thr_${testCase.id.slice("auto_".length)}`;
       setAutomationRunThread(db, { runId: run.id, threadId });
+      runIds.set(testCase.id, run.id);
       threads.set(threadId, testCase.thread);
     }
     const { bb } = reconcileBb({
       get: async ({ threadId }) => {
         const value = threads.get(threadId);
         if (value === null) {
-          throw Object.assign(new Error("not found"), { status: 404 });
+          throw new experimental_BbHttpError({
+            status: 404,
+            code: null,
+            message: "not found",
+            body: null,
+          });
         }
         if (value === "boom") throw new Error("connection refused");
         return value;
       },
+      queued: (threadId) => (threadId === "thr_pending" ? [{}] : []),
     });
-    await reconcileRunningAutomationRuns(bb, db);
+    const unchecked = await reconcileRunningAutomationRuns(
+      bb,
+      db,
+      new Set(runIds.values()),
+    );
+    expect([...unchecked]).toEqual([runIds.get("auto_unreachable")]);
     for (const testCase of cases) {
       const run = listAutomationRuns(db, {
         automationId: testCase.id,
@@ -589,7 +643,7 @@ describe("automation data access", () => {
     const claim = claimAutomationScheduledRun(db, {
       automationId: automation.id,
       expectedNextRunAt: 1000,
-      newNextRunAt: 2000,
+      newNextRunAt: 1000 + 3_600_000,
       now: 1000,
     });
     if (!claim.advanced) throw new Error("claim failed");
@@ -644,17 +698,19 @@ describe("automation data access", () => {
     expect(getAutomation(db, automation.id)?.nextRunAt).toBeNull();
   });
 
-  it("auto-pauses after three consecutive scheduled failures", () => {
+  it("keeps a failing recurring automation on its schedule after two quick retries", () => {
     const db = createTestDb();
     const automation = createScheduledAutomation(db, 1000);
+    const HOUR = 3_600_000;
+    let scheduledSlot = 1000;
     let expectedNextRunAt = 1000;
 
-    for (let failure = 1; failure <= 3; failure += 1) {
-      const advancedNextRunAt = expectedNextRunAt + 60_000;
+    for (let failure = 1; failure <= 5; failure += 1) {
+      if (expectedNextRunAt === scheduledSlot) scheduledSlot += HOUR;
       const claim = claimAutomationScheduledRun(db, {
         automationId: automation.id,
         expectedNextRunAt,
-        newNextRunAt: advancedNextRunAt,
+        newNextRunAt: scheduledSlot,
         now: expectedNextRunAt,
       });
       if (!claim.advanced) throw new Error(`claim ${failure} failed`);
@@ -666,20 +722,39 @@ describe("automation data access", () => {
         now: failedAt,
       });
       const current = getAutomation(db, automation.id);
-      expect(current?.consecutiveFailures).toBe(failure);
-      if (failure < 3) {
-        expectedNextRunAt =
-          failedAt + AUTOMATION_RETRY_BASE_MS * 2 ** (failure - 1);
-        expect(current?.enabled).toBe(true);
-        expect(current?.nextRunAt).toBe(expectedNextRunAt);
-      } else {
-        expect(current?.enabled).toBe(false);
-        expect(current?.nextRunAt).toBeNull();
-        expect(current?.lastError).toContain(
-          "paused after 3 consecutive failures",
-        );
-      }
+      expectedNextRunAt =
+        failure <= AUTOMATION_QUICK_RETRY_LIMIT
+          ? failedAt + AUTOMATION_RETRY_BASE_MS * 2 ** (failure - 1)
+          : scheduledSlot;
+      expect(current).toMatchObject({
+        enabled: true,
+        consecutiveFailures: failure,
+        nextRunAt: expectedNextRunAt,
+        lastError: `dispatch failed ${failure}`,
+      });
     }
+  });
+
+  it("never schedules a quick retry after the next scheduled run", () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, 1000);
+    const nextSlot = 1000 + AUTOMATION_RETRY_BASE_MS / 2;
+    const claim = claimAutomationScheduledRun(db, {
+      automationId: automation.id,
+      expectedNextRunAt: 1000,
+      newNextRunAt: nextSlot,
+      now: 1000,
+    });
+    if (!claim.advanced) throw new Error("claim failed");
+
+    closeAutomationRun(db, {
+      runId: claim.run.id,
+      status: "failed",
+      error: "dispatch failed",
+      now: 1001,
+    });
+
+    expect(getAutomation(db, automation.id)?.nextRunAt).toBe(nextSlot);
   });
 
   it("enforces one running execution per automation", () => {
@@ -806,66 +881,94 @@ describe("automation data access", () => {
     expect(restored?.lastRunStatus).toBe("failed");
   });
 
-  it("does not claim due agent automations when no host is connected", async () => {
-    const db = createTestDb();
-    const automation = createScheduledAutomation(db, 1000);
-    const bb = {
-      sdk: {
-        hosts: {
-          list: async () => [
-            {
-              id: "host_test",
-              name: "host",
-              status: "disconnected",
-              lastSeenAt: null,
-              createdAt: 1,
-              updatedAt: 1,
+  it.each([1000, 2000])(
+    "leaves undispatched agent automations unchanged when next due at %s",
+    async (nextRunAt) => {
+      const db = createTestDb();
+      const automation = createScheduledAutomation(db, nextRunAt);
+      const bb = {
+        sdk: {
+          hosts: {
+            list: vi.fn(async () => {
+              return [
+                {
+                  id: "host_test",
+                  name: "host",
+                  status: "disconnected",
+                  lastSeenAt: null,
+                  createdAt: 1,
+                  updatedAt: 1,
+                },
+              ];
+            }),
+          },
+          projects: {
+            get: async () => {
+              throw new Error("not expected");
             },
-          ],
-        },
-        projects: {
-          get: async () => {
-            throw new Error("not expected");
+          },
+          system: {
+            config: async () => {
+              throw new Error("not expected");
+            },
+          },
+          threads: {
+            get: async () => {
+              throw new Error("not expected");
+            },
+            send: async () => {
+              throw new Error("not expected");
+            },
+            spawn: async () => {
+              throw new Error("not expected");
+            },
+            queue: {
+              list: async () => {
+                throw new Error("not expected");
+              },
+            },
+            events: {
+              list: async () => {
+                throw new Error("not expected");
+              },
+            },
+          },
+          plugins: {
+            experimental_discoverRpc: async () => {
+              throw new Error("not expected");
+            },
+            callRpc: async () => {
+              throw new Error("not expected");
+            },
           },
         },
-        system: {
-          config: async () => {
-            throw new Error("not expected");
-          },
+        server: {
+          loopbackBaseUrl: "http://127.0.0.1:38886",
+          experimental_dataDir: "/tmp/bb-data",
         },
-        threads: {
-          get: async () => {
-            throw new Error("not expected");
-          },
-          send: async () => {
-            throw new Error("not expected");
-          },
-          spawn: async () => {
-            throw new Error("not expected");
-          },
+        realtime: { publish: () => undefined },
+        log: {
+          debug: () => undefined,
+          error: () => undefined,
+          info: () => undefined,
+          warn: () => undefined,
         },
-      },
-      realtime: { publish: () => undefined },
-      log: {
-        debug: () => undefined,
-        error: () => undefined,
-        info: () => undefined,
-        warn: () => undefined,
-      },
-    };
+      };
 
-    await sweepDueAutomations(bb, db, {
-      pluginDataDir: "/tmp",
-      serverUrl: "http://127.0.0.1:38886",
-      serverHostId: "host_server",
-      now: 1000,
-    });
+      await sweepDueAutomations(bb, db, {
+        pluginDataDir: "/tmp",
+        serverHostId: "host_server",
+        scriptRuns: createScriptRunScope(),
+        now: 1000,
+      });
 
-    expect(getAutomation(db, automation.id)?.runCount).toBe(0);
-    expect(
-      listAutomationRuns(db, { automationId: automation.id, limit: 10 }),
-    ).toHaveLength(0);
-  });
+      expect(bb.sdk.hosts.list).toHaveBeenCalledTimes(nextRunAt > 1000 ? 0 : 1);
+      expect(getAutomation(db, automation.id)?.runCount).toBe(0);
+      expect(
+        listAutomationRuns(db, { automationId: automation.id, limit: 10 }),
+      ).toHaveLength(0);
+    },
+  );
 
   it("does not repeatedly select degraded agent executions for sweeping", () => {
     const db = createTestDb();
@@ -1005,7 +1108,7 @@ describe("automation service", () => {
       bb: createAutomationServiceBb(),
       db,
       pluginDataDir,
-      serverUrl: "http://127.0.0.1:38886",
+      scriptRuns: createScriptRunScope(),
     });
     try {
       const created = await service.create({
@@ -1123,7 +1226,7 @@ describe("automation service", () => {
       bb,
       db,
       pluginDataDir,
-      serverUrl: "http://127.0.0.1:38886",
+      scriptRuns: createScriptRunScope(),
     });
     serverHostId = "host_server";
     try {
@@ -1154,7 +1257,7 @@ describe("automation service", () => {
       bb: createAutomationServiceBb(),
       db,
       pluginDataDir,
-      serverUrl: "http://127.0.0.1:38886",
+      scriptRuns: createScriptRunScope(),
     });
     try {
       const created = await service.create({
@@ -1277,6 +1380,10 @@ describe("automation service", () => {
           },
         },
       },
+      server: {
+        loopbackBaseUrl: "http://127.0.0.1:38886",
+        experimental_dataDir: "/tmp/bb-data",
+      },
       realtime: { publish: () => undefined },
       log: {
         debug: () => undefined,
@@ -1289,7 +1396,7 @@ describe("automation service", () => {
       bb,
       db,
       pluginDataDir: "/tmp",
-      serverUrl: "http://127.0.0.1:38886",
+      scriptRuns: createScriptRunScope(),
     });
 
     await expect(
@@ -1340,7 +1447,7 @@ describe("automation service", () => {
       bb: createAutomationServiceBb(),
       db,
       pluginDataDir,
-      serverUrl: "http://127.0.0.1:38886",
+      scriptRuns: createScriptRunScope(),
     });
 
     try {
@@ -1359,6 +1466,83 @@ describe("automation service", () => {
       });
 
       await expect(access(scriptDir)).rejects.toThrow();
+    } finally {
+      await rm(pluginDataDir, { recursive: true, force: true });
+    }
+  });
+
+  const storedNameUuid =
+    "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+
+  it.each([
+    {
+      label: "a name grown by earlier updates",
+      storedName: `launch.${Array.from({ length: 5 }, () => randomUUID()).join(".")}.sh`,
+      storedLength: 194,
+      updatedName: new RegExp(`^launch\\.${storedNameUuid}\\.sh$`, "u"),
+    },
+    {
+      label: "an extensionless name grown by earlier updates",
+      storedName: `run.${randomUUID()}.${randomUUID()}`,
+      storedLength: 77,
+      updatedName: new RegExp(`^run\\.${storedNameUuid}$`, "u"),
+    },
+    {
+      label: "a name at the length limit",
+      storedName: `${"a".repeat(197)}.sh`,
+      storedLength: 200,
+      updatedName: new RegExp(`^a{160}\\.${storedNameUuid}\\.sh$`, "u"),
+    },
+  ])("keeps $label bounded across inline script updates", async (args) => {
+    expect(args.storedName).toHaveLength(args.storedLength);
+    const db = createTestDb();
+    const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-service-"));
+    const automation = createAutomation(db, {
+      id: "auto_script_grown_name",
+      projectId: "proj_test",
+      name: "Grown script name",
+      enabled: true,
+      trigger: oneShotTrigger(),
+      runMode: "script",
+      execution: {
+        mode: "script",
+        scriptFile: args.storedName,
+        timeoutMs: 120_000,
+        workingDirectory: { type: "automation-storage" },
+      },
+      origin: "human",
+      createdByThreadId: null,
+      nextRunAt: Date.now() + 60_000,
+    });
+    const scriptDir = automationScriptDir(pluginDataDir, automation.id);
+    await mkdir(scriptDir, { recursive: true });
+    await writeFile(join(scriptDir, args.storedName), "echo old\n");
+    const service = createAutomationService({
+      bb: createAutomationServiceBb(),
+      db,
+      pluginDataDir,
+      scriptRuns: createScriptRunScope(),
+    });
+
+    try {
+      for (const content of ["echo one\n", "echo two\n", "echo three\n"]) {
+        const updated = await service.update({
+          projectId: "proj_test",
+          automationId: automation.id,
+          script: { script: content },
+        });
+        const execution = updated.execution;
+        if (execution.mode !== "script") {
+          throw new Error("Expected a script automation");
+        }
+        expect(execution.scriptFile).toMatch(args.updatedName);
+        await expect(readdir(scriptDir)).resolves.toEqual([
+          execution.scriptFile,
+        ]);
+        await expect(
+          readFile(join(scriptDir, execution.scriptFile ?? ""), "utf8"),
+        ).resolves.toBe(content);
+      }
     } finally {
       await rm(pluginDataDir, { recursive: true, force: true });
     }
@@ -1392,7 +1576,7 @@ describe("automation service", () => {
       bb: createAutomationServiceBb(),
       db,
       pluginDataDir,
-      serverUrl: "http://127.0.0.1:38886",
+      scriptRuns: createScriptRunScope(),
     });
 
     try {
@@ -1451,7 +1635,7 @@ describe("automation service", () => {
       bb: createAutomationServiceBb(),
       db,
       pluginDataDir,
-      serverUrl: "http://127.0.0.1:38886",
+      scriptRuns: createScriptRunScope(),
     });
 
     try {
@@ -1508,7 +1692,7 @@ describe("automation service", () => {
       bb: createAutomationServiceBb(),
       db,
       pluginDataDir,
-      serverUrl: "http://127.0.0.1:38886",
+      scriptRuns: createScriptRunScope(),
     });
 
     try {
@@ -1547,7 +1731,7 @@ describe("automation CLI --script-file", () => {
       bb: serviceBb,
       db,
       pluginDataDir,
-      serverUrl: "http://127.0.0.1:1",
+      scriptRuns: createScriptRunScope(),
     });
     const sdk = {
       ...serviceBb.sdk,
@@ -1610,6 +1794,89 @@ describe("automation CLI --script-file", () => {
     return id;
   }
 
+  it("preserves a tier named none and clears it with a separate flag", async () => {
+    const t = await setup();
+    try {
+      const created = await t.cli.run(
+        [
+          "create",
+          "--project",
+          "proj_test",
+          "--name",
+          "tier-test",
+          "--in",
+          "30m",
+          "--prompt",
+          "Check the build",
+          "--provider",
+          "codex",
+          "--model",
+          "test-model",
+          "--permission-mode",
+          "auto",
+          "--target-thread",
+          "thr_env",
+          "--service-tier",
+          "none",
+          "--json",
+        ],
+        {},
+      );
+      expect(created.exitCode).toBe(0);
+      const automation = JSON.parse(created.stdout ?? "");
+      expect(automation.execution.serviceTier).toBe("none");
+      const conflict = await t.cli.run(
+        [
+          "update",
+          automation.id,
+          "--project",
+          "proj_test",
+          "--service-tier",
+          "none",
+          "--clear-service-tier",
+        ],
+        {},
+      );
+      expect(conflict.exitCode).not.toBe(0);
+      expect(conflict.stderr).toContain(
+        "Cannot combine --service-tier and --clear-service-tier",
+      );
+      const cleared = await t.cli.run(
+        [
+          "update",
+          automation.id,
+          "--project",
+          "proj_test",
+          "--clear-service-tier",
+          "--json",
+        ],
+        {},
+      );
+      expect(cleared.exitCode).toBe(0);
+      expect(
+        JSON.parse(cleared.stdout ?? "").execution.serviceTier,
+      ).toBeUndefined();
+      const updated = await t.cli.run(
+        [
+          "update",
+          automation.id,
+          "--project",
+          "proj_test",
+          "--service-tier",
+          "none",
+          "--json",
+        ],
+        {},
+      );
+      expect(updated.exitCode).toBe(0);
+      expect(JSON.parse(updated.stdout ?? "").execution.serviceTier).toBe(
+        "none",
+      );
+    } finally {
+      await t.cleanup();
+    }
+  });
+
   it("resolves the source against ctx.cwd and reports the stored snapshot copy", async () => {
     const t = await setup();
     const sourcePath = join(t.srcDir, "hello.sh");
@@ -1640,7 +1907,7 @@ describe("automation CLI --script-file", () => {
       expect(created.stdout).toContain(`Copied ${sourcePath}`);
       expect(created.stdout).toContain(`to ${storedPath}`);
       expect(created.stdout).toContain(
-        `bb automation update ${automationId} --project proj_test --script-file ${sourcePath} --interpreter bash --working-directory project --timeout 120000`,
+        `bb automation update ${automationId} --project proj_test --script-file ${pastedShellArg(sourcePath)}\n`,
       );
       expect(created.stdout).toContain("Working dir: /server/project");
 
@@ -1764,7 +2031,7 @@ describe("automation CLI --script-file", () => {
         `Copied ${sourcePath} (host host_laptop)`,
       );
       expect(inThread.stdout).toContain(
-        `--script-file ${sourcePath} --host host_laptop --interpreter bash --working-directory project`,
+        `--script-file ${pastedShellArg(sourcePath)} --host host_laptop\n`,
       );
 
       const byName = await t.cli.run(
@@ -1829,10 +2096,10 @@ describe("automation CLI --script-file", () => {
     }
   });
 
-  it("prints a refresh command that keeps script settings and quotes the path", async () => {
+  it("prints a refresh command that quotes the path and keeps script settings", async () => {
     const t = await setup();
-    const sourcePath = join(t.srcDir, "my check $(id).py");
-    await writeFile(sourcePath, "print('hi')\n");
+    const sourcePath = join(t.srcDir, "my check $(id).sh");
+    await writeFile(sourcePath, "echo one\n");
     try {
       const created = await t.cli.run(
         [
@@ -1846,18 +2113,45 @@ describe("automation CLI --script-file", () => {
           "--script-file",
           sourcePath,
           "--interpreter",
-          "python3",
+          "sh",
           "--timeout",
           "5000",
           "--env-json",
-          '{"CHANNEL":"qa","MSG":"it\'s"}',
+          '{"CHANNEL":"qa"}',
+          "--working-directory",
+          "automation-storage",
         ],
         {},
       );
       expect(created.exitCode).toBe(0);
       const automationId = idFrom(created.stdout);
       expect(created.stdout).toContain(
-        `bb automation update ${automationId} --project proj_test --script-file '${sourcePath}' --interpreter python3 --working-directory project --timeout 5000 --env-json '{"CHANNEL":"qa","MSG":"it'\\''s"}'`,
+        `bb automation update ${automationId} --project proj_test --script-file '${sourcePath}'\n`,
+      );
+
+      await writeFile(sourcePath, "echo two\n");
+      const refreshed = await t.cli.run(
+        [
+          "update",
+          automationId,
+          "--project",
+          "proj_test",
+          "--script-file",
+          sourcePath,
+          "--json",
+        ],
+        {},
+      );
+      expect(refreshed.exitCode).toBe(0);
+      const { execution } = JSON.parse(refreshed.stdout ?? "");
+      expect(execution).toMatchObject({
+        interpreter: "sh",
+        timeoutMs: 5000,
+        env: { CHANNEL: "qa" },
+        workingDirectory: { type: "automation-storage" },
+      });
+      await expect(readFile(execution.storedScriptPath, "utf8")).resolves.toBe(
+        "echo two\n",
       );
     } finally {
       await t.cleanup();
@@ -1925,89 +2219,183 @@ describe("automation CLI --script-file", () => {
   });
 });
 
-describe("bb CLI injection for script runs", () => {
-  it("prefers the env pointers over PATH and macOS install locations", () => {
-    expect(
-      bbBinaryCandidates({
-        BB_CLI: "/daemon/bundle/bb",
-        BB_CLI_DIR: "/other/dir",
-      })[0],
-    ).toBe("/daemon/bundle/bb");
-    expect(bbBinaryCandidates({ BB_CLI_DIR: "/daemon/bundle" })[0]).toBe(
-      "/daemon/bundle/bb",
-    );
-  });
-
-  it("expands PATH itself so every candidate is absolute", () => {
-    expect(bbBinaryCandidates({ PATH: "/usr/bin:/opt/tools" })).toEqual([
-      "/usr/bin/bb",
-      "/opt/tools/bb",
-      "/opt/homebrew/bin/bb",
-      "/usr/local/bin/bb",
-    ]);
-    expect(
-      bbBinaryCandidates({ PATH: "/usr/bin" }).every((c) => c.startsWith("/")),
-    ).toBe(true);
-  });
-
-  it("drops entries that would resolve against the wrong directory", () => {
-    expect(bbBinaryCandidates({ PATH: "/usr/bin::/bin" })).toEqual([
-      "/usr/bin/bb",
-      "/bin/bb",
-      "/opt/homebrew/bin/bb",
-      "/usr/local/bin/bb",
-    ]);
-    expect(
-      bbBinaryCandidates({ BB_CLI: "  ", BB_CLI_DIR: "", PATH: "" }),
-    ).toEqual(["/opt/homebrew/bin/bb", "/usr/local/bin/bb"]);
-    expect(
-      bbBinaryCandidates({ BB_CLI: "./bb", BB_CLI_DIR: "rel/dir", PATH: "" }),
-    ).toEqual(["/opt/homebrew/bin/bb", "/usr/local/bin/bb"]);
-  });
-
-  it("prepends bb's directory to PATH only when it is absolute", () => {
-    expect(scriptPathEnv("/daemon/bundle/bb", "/usr/bin:/bin")).toBe(
-      "/daemon/bundle:/usr/bin:/bin",
-    );
-    expect(scriptPathEnv("bb", "/usr/bin:/bin")).toBe("/usr/bin:/bin");
-    expect(scriptPathEnv(null, "/usr/bin:/bin")).toBe("/usr/bin:/bin");
-    expect(scriptPathEnv("/daemon/bundle/bb", undefined)).toBe(
-      "/daemon/bundle",
-    );
-  });
-});
-
-async function isProcessRunning(pid: number): Promise<boolean> {
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-    throw error;
-  }
-
-  if (process.platform !== "linux") return true;
-  try {
-    const stat = await readFile(`/proc/${pid}/stat`, "utf8");
-    const closingParen = stat.lastIndexOf(")");
-    const state = stat.slice(closingParen + 2, closingParen + 3);
-    return state !== "Z" && state !== "X";
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ESRCH") return false;
-    throw error;
-  }
-}
-
 describe("script process containment", () => {
-  it("terminates descendant processes when a script times out", async () => {
+  it.skipIf(process.platform === "win32").each([0, 7])(
+    "terminates an unreferenced worker after the script exits with code %i",
+    async (exitCode) => {
+      const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-worker-"));
+      const scriptDir = automationScriptDir(pluginDataDir, "auto_worker");
+      const release = join(pluginDataDir, "release");
+      const lifeline = await experimental_createProcessLifeline();
+      try {
+        await mkdir(scriptDir, { recursive: true });
+        await writeFile(
+          join(scriptDir, "worker.mjs"),
+          [
+            'import { spawn } from "node:child_process";',
+            'import { existsSync } from "node:fs";',
+            `const worker = spawn(process.execPath, ["-e", ${JSON.stringify(`${lifeline.holdSource("worker")}setInterval(() => {}, 1000);`)}], { stdio: "ignore" });`,
+            "worker.unref();",
+            `const gate = setInterval(() => { if (!existsSync(${JSON.stringify(release)})) return; clearInterval(gate); console.log(JSON.stringify({ worker: worker.pid })); process.exit(${exitCode}); }, 10);`,
+          ].join("\n"),
+        );
+        const run = executeStoredScript({
+          pluginDataDir,
+          automationId: "auto_worker",
+          runId: "run_worker",
+          projectId: "proj_test",
+          scriptFile: "worker.mjs",
+          interpreter: "node",
+          timeoutMs: 30_000,
+          serverUrl: "http://127.0.0.1:1",
+          serverDataDir: "/tmp/bb-data",
+          workingDir: scriptsRoot(pluginDataDir),
+          signal: new AbortController().signal,
+        });
+        const [worker] = await lifeline.waitForHolders(1);
+        await writeFile(release, "");
+        const result = await run;
+        const workerMatch = result.output.match(/"worker":(\d+)/u);
+        expect(workerMatch).not.toBeNull();
+        expect(Number(workerMatch?.[1])).toBe(worker?.pid);
+        expect(result.exitCode).toBe(exitCode);
+        expect(result.timedOut).toBe(false);
+        await worker?.exited;
+        expect(worker?.alive()).toBe(false);
+      } finally {
+        await lifeline.close();
+        await rm(pluginDataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("stops a running script and its descendants when the plugin unloads", async ({
+    skip,
+  }) => {
+    skip(process.platform === "win32", BASH_SCRIPT_RUNS_ARE_POSIX_ONLY);
+    const lifeline = await experimental_createProcessLifeline();
+    const children = experimental_trackChildProcesses();
+    const host = createFakePluginHost({
+      pluginId: "automations",
+      sdk: {
+        system: { config: async () => ({ primaryHostId: "host_fake" }) },
+        projects: {
+          async get({ projectId }) {
+            return {
+              id: projectId,
+              kind: "standard" as const,
+              name: "Test Project",
+              gitRemoteUrl: null,
+              createdAt: 1,
+              updatedAt: 1,
+              deletedAt: null,
+              sources: [],
+            };
+          },
+        },
+      },
+    });
+    await plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
+    try {
+      const automation = automationDetailResponseSchema.parse(
+        await host.harness.callRpc("automations_create", {
+          projectId: "proj_test",
+          name: "Long script",
+          enabled: true,
+          trigger: { triggerType: "once", runAt: Date.now() + 60_000 },
+          execution: {
+            mode: "script",
+            script: `"${process.execPath}" -e '${lifeline.holdSource("descendant")}setInterval(() => {}, 1000);' >/dev/null 2>&1 &\nwait\n`,
+            interpreter: "bash",
+            workingDirectory: { type: "automation-storage" },
+          },
+          origin: "human",
+        }),
+      );
+      const started = automationRunRpcResponseSchema.parse(
+        await host.harness.callRpc("automations_run", {
+          projectId: "proj_test",
+          automationId: automation.id,
+        }),
+      );
+      const [descendant] = await lifeline.waitForHolders(1);
+      expect(children.running()).not.toEqual([]);
+
+      const reloaded = await host.harness.reload(
+        plugin as unknown as Parameters<typeof host.harness.reload>[0],
+      );
+      const { runs } = automationRunListResponseSchema.parse(
+        await reloaded.harness.callRpc("automations_runs", {
+          projectId: "proj_test",
+          automationId: automation.id,
+        }),
+      );
+      expect(runs[0]).toMatchObject({
+        id: started.run.id,
+        status: "skipped",
+        skipReason:
+          "interrupted: the automations plugin stopped before the script finished",
+      });
+      await descendant?.exited;
+      await children.waitForExit();
+      expect(children.running()).toEqual([]);
+      await reloaded.harness.dispose();
+    } finally {
+      children.dispose();
+      await lifeline.close();
+    }
+  });
+
+  it("does not start a script after its run scope has stopped", async ({
+    skip,
+  }) => {
+    skip(process.platform === "win32", BASH_SCRIPT_RUNS_ARE_POSIX_ONLY);
+    const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-stopped-"));
+    const scriptDir = automationScriptDir(pluginDataDir, "auto_stopped");
+    const marker = join(pluginDataDir, "started");
+    await mkdir(scriptDir, { recursive: true });
+    await writeFile(join(scriptDir, "script.sh"), `touch "${marker}"\n`);
+    const scriptRuns = createScriptRunScope();
+    await scriptRuns.stop();
+    try {
+      const result = await executeStoredScript({
+        pluginDataDir,
+        automationId: "auto_stopped",
+        runId: "run_stopped",
+        projectId: "proj_test",
+        scriptFile: "script.sh",
+        interpreter: "bash",
+        timeoutMs: 10_000,
+        serverUrl: "http://127.0.0.1:38886",
+        serverDataDir: "/tmp/bb-data",
+        workingDir: scriptsRoot(pluginDataDir),
+        signal: scriptRuns.signal,
+      });
+      expect(result).toMatchObject({ interrupted: true, exitCode: null });
+      expect(mapScriptResultToRun(result)).toMatchObject({
+        status: "skipped",
+        skipReason:
+          "interrupted: the automations plugin stopped before the script finished",
+      });
+      await expect(access(marker)).rejects.toThrow();
+    } finally {
+      await rm(pluginDataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("terminates descendant processes when a script times out", async ({
+    skip,
+  }) => {
+    skip(process.platform === "win32", BASH_SCRIPT_RUNS_ARE_POSIX_ONLY);
     const pluginDataDir = await mkdtemp(
       join(tmpdir(), "bb-auto-process-group-"),
     );
     const scriptDir = automationScriptDir(pluginDataDir, "auto_timeout");
     await mkdir(scriptDir, { recursive: true });
+    const descendant = await experimental_createDescendantPipe();
     await writeFile(
       join(scriptDir, "script.sh"),
-      "sleep 30 &\nchild_pid=$!\nprintf 'child_pid=%s\\n' \"$child_pid\"\nwait $child_pid\n",
+      `sleep 30 > "${descendant.path}" &\nchild_pid=$!\nwait $child_pid\n`,
     );
 
     try {
@@ -2020,21 +2408,15 @@ describe("script process containment", () => {
         interpreter: "bash",
         timeoutMs: 1_000,
         serverUrl: "http://127.0.0.1:38886",
+        serverDataDir: "/tmp/bb-data",
         workingDir: scriptsRoot(pluginDataDir),
+        signal: new AbortController().signal,
       });
-      const childPidMatch = result.output.match(/^child_pid=(\d+)$/mu);
-      const childPid = Number.parseInt(childPidMatch?.[1] ?? "", 10);
       expect(result.timedOut).toBe(true);
-      expect(Number.isSafeInteger(childPid)).toBe(true);
-
-      let childRunning = true;
-      for (let attempt = 0; attempt < 20; attempt += 1) {
-        childRunning = await isProcessRunning(childPid);
-        if (!childRunning) break;
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-      expect(childRunning).toBe(false);
+      await descendant.opened;
+      await descendant.closed;
     } finally {
+      await descendant.dispose();
       await rm(pluginDataDir, { recursive: true, force: true });
     }
   });
@@ -2129,6 +2511,10 @@ describe("script project context", () => {
           }),
         },
       },
+      server: {
+        loopbackBaseUrl: "http://127.0.0.1:38886",
+        experimental_dataDir: "/tmp/bb-data",
+      },
       realtime: { publish: () => undefined },
       log: {
         debug: () => undefined,
@@ -2151,7 +2537,7 @@ describe("script project context", () => {
             now: Date.now(),
           });
         },
-        serverUrl: "http://127.0.0.1:38886",
+        scriptRuns: createScriptRunScope(),
         resolveWorkingDirectory: createScriptWorkingDirectoryResolver({
           sdk: bb.sdk,
           pluginDataDir,
@@ -2182,7 +2568,7 @@ describe("script project context", () => {
         } as never,
         db,
         pluginDataDir,
-        serverUrl: "http://127.0.0.1:38886",
+        scriptRuns: createScriptRunScope(),
       });
       const shown = await service.get({
         projectId: automation.projectId,
@@ -2203,7 +2589,10 @@ describe("script project context", () => {
     }
   }
 
-  it("runs in the actual server-host source instead of a remote primary source", async () => {
+  it("runs in the actual server-host source instead of a remote primary source", async ({
+    skip,
+  }) => {
+    skip(process.platform === "win32", BASH_SCRIPT_RUNS_ARE_POSIX_ONLY);
     const serverProjectDir = await mkdtemp(join(tmpdir(), "bb-auto-server-"));
     const remoteProjectDir = await mkdtemp(join(tmpdir(), "bb-auto-remote-"));
     await mkdir(join(serverProjectDir, "bin"));
@@ -2241,7 +2630,10 @@ describe("script project context", () => {
     }
   });
 
-  it("reports a resolved directory equal to the process working directory", async () => {
+  it("reports a resolved directory equal to the process working directory", async ({
+    skip,
+  }) => {
+    skip(process.platform === "win32", BASH_SCRIPT_RUNS_ARE_POSIX_ONLY);
     const serverProjectDir = await mkdtemp(join(tmpdir(), "bb-auto-server-"));
     const explicitDir = await mkdtemp(join(tmpdir(), "bb-auto-explicit-"));
     const sources = [
@@ -2353,7 +2745,10 @@ describe("script project context", () => {
     });
   });
 
-  it("includes the first stderr line in a failed run summary", async () => {
+  it("includes the first stderr line in a failed run summary", async ({
+    skip,
+  }) => {
+    skip(process.platform === "win32", BASH_SCRIPT_RUNS_ARE_POSIX_ONLY);
     const result = await runScriptAutomation({
       script:
         "printf 'stdout kept\\n'\nprintf '\\n  missing project file  \\nlater detail\\n' >&2\nexit 2\n",
@@ -2385,6 +2780,7 @@ describe("script wake gate", () => {
         output: "",
         stderr: "",
         timedOut: false,
+        interrupted: false,
       }),
     ).toMatchObject({ status: "skipped", skipReason: "empty output" });
     expect(
@@ -2393,6 +2789,7 @@ describe("script wake gate", () => {
         output: 'nothing\n{"wakeAgent": false}',
         stderr: "",
         timedOut: false,
+        interrupted: false,
       }),
     ).toMatchObject({ status: "skipped", skipReason: "wakeAgent false" });
     expect(
@@ -2401,13 +2798,20 @@ describe("script wake gate", () => {
         output: "bad",
         stderr: "",
         timedOut: false,
+        interrupted: false,
       }),
     ).toMatchObject({ status: "failed", error: "Script exited with code 2" });
   });
 
   it("caps stderr failure details", () => {
     const stderr = `${"x".repeat(400)}\nsecond line\n`;
-    const result = { exitCode: 1, output: stderr, stderr, timedOut: false };
+    const result = {
+      exitCode: 1,
+      output: stderr,
+      stderr,
+      timedOut: false,
+      interrupted: false,
+    };
     expect(mapScriptResultToRun(result).error).toBe(
       `Script exited with code 1: ${"x".repeat(199)}…`,
     );
@@ -2415,7 +2819,13 @@ describe("script wake gate", () => {
 
   it("skips blank and carriage-return lines before the first stderr detail", () => {
     const stderr = "\r\n   \r\n\r\nreal failure\r\nlater line\r\n";
-    const result = { exitCode: 1, output: stderr, stderr, timedOut: false };
+    const result = {
+      exitCode: 1,
+      output: stderr,
+      stderr,
+      timedOut: false,
+      interrupted: false,
+    };
     expect(mapScriptResultToRun(result).error).toBe(
       "Script exited with code 1: real failure",
     );
@@ -2423,7 +2833,13 @@ describe("script wake gate", () => {
 
   it("omits the detail when stderr holds only line breaks", () => {
     const stderr = "\n".repeat(200_000);
-    const result = { exitCode: 1, output: "", stderr, timedOut: false };
+    const result = {
+      exitCode: 1,
+      output: "",
+      stderr,
+      timedOut: false,
+      interrupted: false,
+    };
     expect(mapScriptResultToRun(result).error).toBe(
       "Script exited with code 1",
     );
@@ -2431,7 +2847,13 @@ describe("script wake gate", () => {
 
   it("finds a trailing stderr detail after a large run of blank lines", () => {
     const stderr = `${"\n".repeat(200_000)}last gasp`;
-    const result = { exitCode: 1, output: "", stderr, timedOut: false };
+    const result = {
+      exitCode: 1,
+      output: "",
+      stderr,
+      timedOut: false,
+      interrupted: false,
+    };
     expect(mapScriptResultToRun(result).error).toBe(
       "Script exited with code 1: last gasp",
     );
@@ -2439,7 +2861,13 @@ describe("script wake gate", () => {
 
   it("removes terminal control sequences from stderr failure details", () => {
     const stderr = "\u001b]52;c;SGVsbG8=\u0007\u001b[31mdanger\u001b[0m\n";
-    const result = { exitCode: 1, output: stderr, stderr, timedOut: false };
+    const result = {
+      exitCode: 1,
+      output: stderr,
+      stderr,
+      timedOut: false,
+      interrupted: false,
+    };
     expect(mapScriptResultToRun(result).error).toBe(
       "Script exited with code 1: danger",
     );
@@ -2451,6 +2879,7 @@ describe("legacy import", () => {
   it("ingests legacy rows, moves environment into agent execution, and imports scripts once", async () => {
     const db = createTestDb();
     const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-plugin-"));
+    onTestFinished(() => rm(pluginDataDir, { recursive: true, force: true }));
     await mkdir(join(pluginDataDir, "import"), { recursive: true });
     await writeFile(
       join(pluginDataDir, "import", "legacy-automations.json"),
@@ -2563,6 +2992,198 @@ describe("legacy import", () => {
       } finally {
         await rm(pluginDataDir, { recursive: true, force: true });
       }
+    }
+  });
+});
+
+describe("automation CLI agent provider and model defaults", () => {
+  type NewThreadExecutionArgs = {
+    projectId: string;
+    parentThreadId?: string;
+    providerId?: string;
+    model?: string;
+    environmentId?: string;
+    hostId?: string;
+  };
+
+  async function setup(
+    resolve: (
+      args: NewThreadExecutionArgs,
+    ) => Promise<{ providerId: string; model: string }>,
+  ) {
+    const db = createTestDb();
+    const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-5927-data-"));
+    const serviceBb = createAutomationServiceBb();
+    const lookups: NewThreadExecutionArgs[] = [];
+    const sdk = {
+      ...serviceBb.sdk,
+      projects: {
+        ...serviceBb.sdk.projects,
+        newThreadExecution: async (args: NewThreadExecutionArgs) => {
+          lookups.push(args);
+          return resolve(args);
+        },
+      },
+      providers: {
+        list: async () =>
+          ["claude-code", "codex"].map((id) => ({
+            id,
+            available: true,
+            capabilities: { permissionModes: ["accept-edits", "auto", "full"] },
+          })) as never,
+      },
+    };
+    const service = createAutomationService({
+      bb: { ...serviceBb, sdk: sdk as never },
+      db,
+      pluginDataDir,
+      scriptRuns: createScriptRunScope(),
+    });
+    let cli: PluginCliRegistration | undefined;
+    registerAutomationCli({
+      bb: {
+        sdk: sdk as never,
+        cli: {
+          register: (registration) => {
+            cli = registration;
+          },
+        },
+      },
+      service,
+    });
+    if (!cli) throw new Error("automation CLI was not registered");
+    const registered = cli;
+    return {
+      lookups,
+      async create(flags: string[], ctx: { threadId?: string } = {}) {
+        const result = await registered.run(
+          [
+            "create",
+            "--project",
+            "proj_test",
+            "--name",
+            "Defaults",
+            "--in",
+            "1d",
+            "--prompt",
+            "Summarize the day",
+            "--disabled",
+            "--json",
+            ...flags,
+          ],
+          ctx,
+        );
+        return result;
+      },
+      async cleanup() {
+        await rm(pluginDataDir, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it("resolves omitted provider and model on the server with the calling thread as the parent", async () => {
+    const t = await setup(async () => ({
+      providerId: "claude-code",
+      model: "claude-opus-4",
+    }));
+    try {
+      const result = await t.create([], { threadId: "thr_caller" });
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout ?? "").execution).toMatchObject({
+        providerId: "claude-code",
+        model: "claude-opus-4",
+      });
+      expect(t.lookups).toEqual([
+        { projectId: "proj_test", parentThreadId: "thr_caller" },
+      ]);
+    } finally {
+      await t.cleanup();
+    }
+  });
+
+  it("passes one explicit flag to the lookup and skips it when both are given", async () => {
+    const t = await setup(async (args) => ({
+      providerId: args.providerId ?? "claude-code",
+      model: args.model ?? "gpt-5.3-codex",
+    }));
+    try {
+      const providerOnly = await t.create(["--provider", "codex"], {
+        threadId: "thr_caller",
+      });
+      expect(providerOnly.exitCode, providerOnly.stderr).toBe(0);
+      expect(JSON.parse(providerOnly.stdout ?? "").execution).toMatchObject({
+        providerId: "codex",
+        model: "gpt-5.3-codex",
+      });
+
+      const modelOnly = await t.create(["--model", "claude-haiku-4-5"], {
+        threadId: "thr_caller",
+      });
+      expect(modelOnly.exitCode, modelOnly.stderr).toBe(0);
+      expect(JSON.parse(modelOnly.stdout ?? "").execution).toMatchObject({
+        providerId: "claude-code",
+        model: "claude-haiku-4-5",
+      });
+
+      const both = await t.create(
+        ["--provider", "codex", "--model", "gpt-5.2"],
+        { threadId: "thr_caller" },
+      );
+      expect(both.exitCode, both.stderr).toBe(0);
+      expect(JSON.parse(both.stdout ?? "").execution).toMatchObject({
+        providerId: "codex",
+        model: "gpt-5.2",
+      });
+
+      expect(t.lookups).toEqual([
+        {
+          projectId: "proj_test",
+          parentThreadId: "thr_caller",
+          providerId: "codex",
+        },
+        {
+          projectId: "proj_test",
+          parentThreadId: "thr_caller",
+          model: "claude-haiku-4-5",
+        },
+      ]);
+    } finally {
+      await t.cleanup();
+    }
+  });
+
+  it("outside a thread, asks for the defaults where the automation will run", async () => {
+    const t = await setup(async () => ({
+      providerId: "codex",
+      model: "gpt-5.2",
+    }));
+    try {
+      const projectDefault = await t.create([]);
+      expect(projectDefault.exitCode, projectDefault.stderr).toBe(0);
+      const reused = await t.create(["--environment", "env_existing"]);
+      expect(reused.exitCode, reused.stderr).toBe(0);
+
+      expect(t.lookups).toEqual([
+        { projectId: "proj_test" },
+        { projectId: "proj_test", environmentId: "env_existing" },
+      ]);
+    } finally {
+      await t.cleanup();
+    }
+  });
+
+  it("fails with the server's reason when no default can be resolved", async () => {
+    const t = await setup(async () => {
+      throw new Error(
+        "Unable to load codex models to resolve the default. Sign in required",
+      );
+    });
+    try {
+      await expect(
+        t.create(["--provider", "codex"], { threadId: "thr_caller" }),
+      ).rejects.toThrow("Sign in required");
+    } finally {
+      await t.cleanup();
     }
   });
 });

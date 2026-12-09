@@ -10,7 +10,12 @@ Ordinary tasks do not authorize a workflow run.
 
 A workflow puts deterministic control flow around normal BB worker threads. The
 script can fan out work, pipeline stages, verify results, and return structured
-data. Worker threads retain normal workspace tools and permissions.
+data. Worker threads retain normal file tools and permissions.
+
+The plugin is disabled on fresh installations; `bb plugin enable workflows`
+turns it on. Workflow run and validation require a BB project thread
+with an execution environment. A server-placed bb harness thread cannot
+run or validate a workflow yet; do not claim an inline script bypasses this.
 
 ## Start safely
 
@@ -27,7 +32,11 @@ Check an explicit model selection with:
 ```sh
 bb provider list --environment "$BB_ENVIRONMENT_ID" --json
 bb provider models <provider-id> --environment "$BB_ENVIRONMENT_ID" --json
+bb provider models <provider-id> --environment "$BB_ENVIRONMENT_ID" --selected-model <model-id> --json
 ```
+
+A model with `reasoningDiscovery: "unknown"` lists no reasoning levels until
+its levels are discovered. The `--selected-model` form discovers them.
 
 Do not guess model identifiers or partial selection tuples.
 
@@ -38,7 +47,7 @@ Do not guess model identifiers or partial selection tuples.
 - Read references/orchestration.md when you design pipelines, barriers,
   verification, panels, loops, or other quality controls.
 - Read references/runs.md when you validate, start, inspect, stop, or resume a
-  workflow.
+  workflow, or change the plugin's run limits.
 
 ## Minimal source
 
@@ -87,8 +96,8 @@ After a successful agent-tool call, copy its previewDirective into the
 assistant response as one standalone line. Do not edit or repeat it.
 
 Use bb workflows status for compact progress. Redirect bounded history pages
-into BB_THREAD_STORAGE before inspection because history can contain full
-prompts and results.
+into a file on a selected machine before inspection because history can
+contain full prompts and results. Hostless threads have no BB_THREAD_STORAGE.
 
 ## Quality check
 

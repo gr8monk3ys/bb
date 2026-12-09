@@ -5,7 +5,7 @@
   ],
   "compilerOptions": {
     "rootDir": ".",
-    "types": ["node"]
+    "types": []
   },
   "include": ["src", "test"]
 }

@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { directoryFromPath } from "@bb/thread-view";
+import { joinHostPath, normalizeHostPath } from "@bb/domain";
 import {
   COARSE_POINTER_COMPACT_ICON_SIZE_CLASS,
   COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS,
@@ -20,7 +21,7 @@ import { EmptyStatePanel } from "@bb/shared-ui/empty-state";
 import { LIST_HOVER_TRANSITION } from "@bb/shared-ui/motion";
 import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
 import { Input } from "@bb/shared-ui/input";
-import { TruncateStart } from "@/components/ui/truncate-start.js";
+import { TruncateStart } from "@bb/shared-ui/truncate-start";
 import {
   useFileSearchSuggestions,
   type FilePathSearchSuggestion,
@@ -34,24 +35,33 @@ import {
 import {
   getFileNameFromPath,
   resolveRightPanelFileIconName,
-} from "./rightPanelFileVisuals";
+} from "@bb/shared-ui/right-panel-file-visuals";
 import { cn } from "@bb/shared-ui/lib/utils";
+import { AppCommandShortcutHint } from "@/components/commands/AppCommandShortcutHint";
 import { useAppCommandShortcut } from "@/components/commands/AppCommandProvider";
 import { formatRelativeTime } from "@/lib/relative-time";
+import { useHostDirectory } from "@/hooks/queries/host-queries";
 import {
   LAUNCHER_ROW_BASE_CLASS,
   LAUNCHER_ROW_ICON_CLASS,
   LauncherRowTrailing,
   LauncherSectionHeader,
 } from "./launcherRow";
+import {
+  matchNewTabActions,
+  NewTabActions,
+  type NewTabAction,
+} from "./NewTabActions";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 export interface NewTabFileSearchProps {
   projectId: string | undefined;
   environmentId: string | null;
   hostId?: string | null;
+  hostPathHostId?: string | null;
   currentThreadId: string;
   autoFocus: boolean;
-  idleActions: ReactNode;
+  actions: readonly NewTabAction[];
   initialQuery?: string;
   onAutoFocusHandled: () => void;
   onSelect: (selection: FileSearchSelection) => void;
@@ -65,6 +75,20 @@ interface FileResultRowProps {
   isActive: boolean;
   onActivate: () => void;
   onSelect: (suggestion: FilePathSearchSuggestion) => void;
+}
+
+interface HostPathResultRowProps {
+  id: string;
+  path: string;
+  isActive: boolean;
+  onActivate: () => void;
+  onSelect: (path: string) => void;
+}
+
+interface ActionResultRowProps {
+  action: NewTabAction;
+  isActive: boolean;
+  onActivate: () => void;
 }
 
 interface RecentResultRowProps {
@@ -83,6 +107,8 @@ interface FileSearchMessageProps {
 }
 
 type FileSearchSectionEntry =
+  | { kind: "action"; action: NewTabAction }
+  | { kind: "host-path"; path: string }
   | { kind: "suggestion"; suggestion: FilePathSearchSuggestion }
   | { kind: "recent"; item: ThreadRecentItem };
 
@@ -98,9 +124,11 @@ interface FileSearchSection {
 
 type LauncherKeyDownHandler = (event: KeyboardEvent<HTMLElement>) => void;
 type FileSearchSource = FilePathSearchSuggestion["source"];
-type FileSearchSectionKind = "files" | "recent";
+type FileSearchSectionKind = "actions" | "files" | "recent";
 
 interface GroupFileSearchSectionsArgs {
+  actions: readonly NewTabAction[];
+  hostPath: string | null;
   suggestions: readonly FilePathSearchSuggestion[];
   recentEntries: readonly FileSearchSectionEntry[];
 }
@@ -111,6 +139,7 @@ interface LauncherTileProps {
   onActivate: () => void;
   onSelect: () => void;
   title?: string;
+  disabled?: boolean;
   children: ReactNode;
 }
 
@@ -122,17 +151,19 @@ interface ShowMoreToggleProps {
 
 const FILE_SEARCH_LIMIT = 20;
 const FILE_SEARCH_SECTION_ORDER: readonly FileSearchSectionKind[] = [
+  "actions",
   "files",
   "recent",
 ];
 
 const FILE_SEARCH_SECTION_LABELS = {
+  actions: "Actions",
   files: "Files",
   recent: "Recent",
 } satisfies Record<FileSearchSectionKind, string>;
 
 const FILE_SEARCH_SOURCE_LABELS = {
-  workspace: "Workspace",
+  workspace: "Folder",
   "thread-storage": "Thread storage",
 } satisfies Record<FileSearchSource, string>;
 
@@ -145,6 +176,12 @@ function getFileSearchResultId(suggestion: FilePathSearchSuggestion): string {
 }
 
 function getFileSearchEntryId(entry: FileSearchSectionEntry): string {
+  if (entry.kind === "action") {
+    return entry.action.id;
+  }
+  if (entry.kind === "host-path") {
+    return `file-search-result-host-${encodeURIComponent(entry.path)}`;
+  }
   if (entry.kind === "recent") {
     return `${RECENT_ENTRY_ID_PREFIX}-${entry.item.source}-${encodeURIComponent(
       entry.item.path,
@@ -159,7 +196,28 @@ function getFileSearchResultTitle(
   return `${FILE_SEARCH_SOURCE_LABELS[suggestion.source]}: ${suggestion.path}`;
 }
 
+const HOME_PATH_PREFIX = "~/";
+
+function parseTypedHostPath(
+  query: string,
+  homeDirectory: string | null,
+): string | null {
+  if (query.startsWith(HOME_PATH_PREFIX)) {
+    const relativePath = query.slice(HOME_PATH_PREFIX.length);
+    return homeDirectory === null || relativePath.length === 0
+      ? null
+      : joinHostPath({ rootPath: homeDirectory, relativePath });
+  }
+  return normalizeHostPath(query);
+}
+
+function isNavigableEntry(entry: FileSearchSectionEntry): boolean {
+  return entry.kind !== "action" || !entry.action.disabled;
+}
+
 function groupFileSearchSections({
+  actions,
+  hostPath,
   recentEntries,
   suggestions,
 }: GroupFileSearchSectionsArgs): FileSearchSection[] {
@@ -179,6 +237,20 @@ function groupFileSearchSections({
     sectionsByKind.set(sectionKind, created);
     return created;
   };
+
+  for (const action of actions) {
+    ensureSection("actions").items.push({
+      entry: { kind: "action", action },
+      index: 0,
+    });
+  }
+
+  if (hostPath !== null) {
+    ensureSection("files").items.push({
+      entry: { kind: "host-path", path: hostPath },
+      index: 0,
+    });
+  }
 
   for (const suggestion of suggestions) {
     ensureSection("files").items.push({
@@ -201,6 +273,9 @@ function groupFileSearchSections({
       {
         ...section,
         items: section.items.map(({ entry }) => {
+          if (!isNavigableEntry(entry)) {
+            return { entry, index: -1 };
+          }
           const index = nextIndex;
           nextIndex += 1;
           return { entry, index };
@@ -238,6 +313,7 @@ function LauncherTile({
   onActivate,
   onSelect,
   title,
+  disabled = false,
   children,
 }: LauncherTileProps) {
   return (
@@ -247,14 +323,17 @@ function LauncherTile({
       data-panel-new-tab-item=""
       role="option"
       aria-selected={isActive}
+      aria-disabled={disabled || undefined}
+      disabled={disabled}
       onClick={onSelect}
       onMouseEnter={onActivate}
       onFocus={onActivate}
       title={title}
       className={cn(
         LAUNCHER_ROW_BASE_CLASS,
-        "relative scroll-mt-7",
-        isActive ? "bg-state-active" : "hover:bg-state-hover",
+        "relative scroll-mt-7 disabled:cursor-default",
+        isActive && "bg-state-active",
+        !isActive && !disabled && "hover:bg-state-hover",
       )}
     >
       {children}
@@ -311,6 +390,69 @@ function FileResultRow({
         ) : null}
       </div>
     </button>
+  );
+}
+
+function HostPathResultRow({
+  id,
+  path,
+  isActive,
+  onActivate,
+  onSelect,
+}: HostPathResultRowProps) {
+  const handleSelect = useCallback(() => {
+    onSelect(path);
+  }, [onSelect, path]);
+  const directory = directoryFromPath(path);
+
+  return (
+    <LauncherTile
+      id={id}
+      isActive={isActive}
+      onActivate={onActivate}
+      onSelect={handleSelect}
+      title={path}
+    >
+      <span className={LAUNCHER_ROW_ICON_CLASS}>
+        <Icon
+          name={resolveRightPanelFileIconName(path)}
+          className={COARSE_POINTER_COMPACT_ICON_SIZE_CLASS}
+          aria-hidden
+        />
+      </span>
+      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span className="truncate text-foreground">
+          {getFileNameFromPath({ path })}
+        </span>
+        {directory ? (
+          <TruncateStart className="text-muted-foreground [flex-shrink:9999]">
+            {directory}
+          </TruncateStart>
+        ) : null}
+      </span>
+    </LauncherTile>
+  );
+}
+
+function ActionResultRow({
+  action,
+  isActive,
+  onActivate,
+}: ActionResultRowProps) {
+  return (
+    <LauncherTile
+      id={action.id}
+      isActive={isActive}
+      onActivate={onActivate}
+      onSelect={action.onSelect}
+      disabled={action.disabled}
+    >
+      <span className={LAUNCHER_ROW_ICON_CLASS}>{action.icon}</span>
+      <span className="min-w-0 flex-1 truncate text-foreground">
+        {action.label}
+      </span>
+      <AppCommandShortcutHint shortcut={action.shortcut} />
+    </LauncherTile>
   );
 }
 
@@ -395,9 +537,10 @@ export function NewTabFileSearch({
   projectId,
   environmentId,
   hostId,
+  hostPathHostId = null,
   currentThreadId,
   autoFocus,
-  idleActions,
+  actions,
   initialQuery = "",
   onAutoFocusHandled,
   onSelect,
@@ -436,6 +579,21 @@ export function NewTabFileSearch({
     hostId,
     currentThreadId,
   });
+  const homeDirectoryQuery = useHostDirectory(
+    trimmedQuery.startsWith(HOME_PATH_PREFIX) ? hostPathHostId : null,
+    null,
+  );
+  const hostPath =
+    hostPathHostId === null
+      ? null
+      : parseTypedHostPath(
+          trimmedQuery,
+          homeDirectoryQuery.data?.directory ?? null,
+        );
+  const matchedActions = useMemo(
+    () => matchNewTabActions(actions, trimmedQuery),
+    [actions, trimmedQuery],
+  );
   const searchSuggestions = useMemo(
     () => (hasQuery ? suggestions : []),
     [hasQuery, suggestions],
@@ -457,16 +615,32 @@ export function NewTabFileSearch({
   const sections = useMemo(
     () =>
       groupFileSearchSections({
+        actions: matchedActions,
+        hostPath,
         recentEntries,
         suggestions: searchSuggestions,
       }),
-    [recentEntries, searchSuggestions],
+    [hostPath, matchedActions, recentEntries, searchSuggestions],
   );
   const navigableEntries = useMemo(
     () =>
-      sections.flatMap((section) => section.items.map(({ entry }) => entry)),
+      sections.flatMap((section) =>
+        section.items.flatMap(({ entry, index }) =>
+          index >= 0 ? [entry] : [],
+        ),
+      ),
     [sections],
   );
+  const navigableEntriesKey = navigableEntries
+    .map(getFileSearchEntryId)
+    .join("\n");
+  const [activeIndexEntriesKey, setActiveIndexEntriesKey] = useState<
+    string | null
+  >(null);
+  if (activeIndexEntriesKey !== navigableEntriesKey) {
+    setActiveIndexEntriesKey(navigableEntriesKey);
+    setActiveIndex(navigableEntriesKey.length > 0 ? 0 : -1);
+  }
   const activeEntry = useMemo(
     () =>
       activeIndex >= 0 && activeIndex < navigableEntries.length
@@ -505,13 +679,16 @@ export function NewTabFileSearch({
     onAutoFocusHandled();
   }, [autoFocus, isPointerCoarse, onAutoFocusHandled]);
 
-  useEffect(() => {
-    setActiveIndex(navigableEntries.length > 0 ? 0 : -1);
-  }, [navigableEntries]);
-
   const handleFileSelect = useCallback(
     (suggestion: FilePathSearchSuggestion) => {
       onSelect({ source: suggestion.source, path: suggestion.path });
+    },
+    [onSelect],
+  );
+
+  const handleHostPathSelect = useCallback(
+    (path: string) => {
+      onSelect({ source: "host", path });
     },
     [onSelect],
   );
@@ -547,8 +724,16 @@ export function NewTabFileSearch({
         return;
       }
 
-      if (event.key === "Enter" && activeEntry) {
+      if (isNonImeKey(event, "Enter") && activeEntry) {
         event.preventDefault();
+        if (activeEntry.kind === "action") {
+          activeEntry.action.onSelect();
+          return;
+        }
+        if (activeEntry.kind === "host-path") {
+          handleHostPathSelect(activeEntry.path);
+          return;
+        }
         if (activeEntry.kind === "recent") {
           handleRecentSelect(activeEntry.item);
           return;
@@ -561,6 +746,7 @@ export function NewTabFileSearch({
     [
       activeEntry,
       handleFileSelect,
+      handleHostPathSelect,
       handleRecentSelect,
       navigableEntries.length,
     ],
@@ -570,6 +756,10 @@ export function NewTabFileSearch({
     ? getFileSearchEntryId(activeEntry)
     : undefined;
   const hasListbox = !isUnavailable && navigableEntries.length > 0;
+  const searchLabel =
+    actions.length > 0 ? "Search files and actions" : "Search files";
+
+  const idleActions = <NewTabActions actions={actions} />;
 
   if (!showFileSearch) {
     return <div className="flex min-w-0 flex-col gap-3">{idleActions}</div>;
@@ -595,17 +785,17 @@ export function NewTabFileSearch({
           role="combobox"
           aria-label={
             quickOpenShortcut
-              ? `Search files (${quickOpenShortcut.label})`
-              : "Search files"
+              ? `${searchLabel} (${quickOpenShortcut.label})`
+              : searchLabel
           }
           aria-keyshortcuts={quickOpenShortcut?.ariaKeyshortcuts}
           aria-autocomplete="list"
           aria-expanded={hasListbox}
           aria-controls={hasListbox ? listboxId : undefined}
           aria-activedescendant={hasListbox ? activeEntryId : undefined}
-          placeholder={isUnavailable ? "No searchable source" : "Search files"}
+          placeholder={isUnavailable ? "No searchable source" : searchLabel}
           className={cn(
-            "h-8 pl-8 pr-8 focus-visible:ring-0 max-md:pointer-coarse:h-10",
+            "h-8 pl-8 pr-8 focus-visible:border-input focus-visible:ring-0 max-md:pointer-coarse:h-10",
             COARSE_POINTER_TEXT_SM_CLASS,
           )}
         />
@@ -635,6 +825,7 @@ export function NewTabFileSearch({
           nowMs={nowMs}
           onActivateIndex={setActiveIndex}
           onSuggestionSelect={handleFileSelect}
+          onHostPathSelect={handleHostPathSelect}
           onRecentSelect={handleRecentSelect}
           recent={{
             count: recentItems.length,
@@ -674,6 +865,7 @@ interface NewTabResultsProps {
   nowMs: number;
   onActivateIndex: (index: number) => void;
   onSuggestionSelect: (suggestion: FilePathSearchSuggestion) => void;
+  onHostPathSelect: (path: string) => void;
   onRecentSelect: (item: ThreadRecentItem) => void;
   recent: NewTabRecentState;
   sections: readonly FileSearchSection[];
@@ -688,24 +880,23 @@ function NewTabResults({
   nowMs,
   onActivateIndex,
   onSuggestionSelect,
+  onHostPathSelect,
   onRecentSelect,
   recent,
   sections,
 }: NewTabResultsProps) {
-  const filesSection = sections.find((section) => section.kind === "files");
-  const recentSection = sections.find((section) => section.kind === "recent");
-  const showFilesSection = filesSection !== undefined;
-  const showRecentSection =
-    !hasQuery && (recentSection !== undefined || recent.emptyHintVisible);
+  const showFilesSection = sections.some((section) => section.kind === "files");
   const showLoading = isLoading && !showFilesSection;
   const showError = searchError && !showFilesSection && !showLoading;
   const showNoSearchResults =
     hasQuery && !showFilesSection && !showLoading && !showError;
   const showSearchMessage = showLoading || showError || showNoSearchResults;
-  const hasRecentSectionPredecessor = showFilesSection || showSearchMessage;
+  const hasRecentSectionPredecessor = !hasQuery && showSearchMessage;
   const showEmptyMessage =
-    !showFilesSection && !showRecentSection && !showLoading && !showError;
-  const showListbox = showFilesSection || recentSection !== undefined;
+    sections.length === 0 &&
+    !recent.emptyHintVisible &&
+    !showLoading &&
+    !showError;
 
   if (showEmptyMessage) {
     return (
@@ -718,89 +909,110 @@ function NewTabResults({
     );
   }
 
+  const searchMessage = showSearchMessage ? (
+    <FileSearchMessage
+      iconName={
+        showError ? "AlertCircle" : showLoading ? "Spinner" : "FileQuestion"
+      }
+      iconClassName={showLoading ? "animate-spin" : undefined}
+      message={
+        showError
+          ? "Search failed."
+          : showLoading
+            ? "Searching files..."
+            : "No files match your search."
+      }
+    />
+  ) : null;
+
   return (
     <div className="pb-1">
-      {showSearchMessage ? (
-        <FileSearchMessage
-          iconName={
-            showError ? "AlertCircle" : showLoading ? "Spinner" : "FileQuestion"
-          }
-          iconClassName={showLoading ? "animate-spin" : undefined}
-          message={
-            showError
-              ? "Search failed."
-              : showLoading
-                ? "Searching files..."
-                : "No results match your search."
-          }
-        />
-      ) : null}
+      {hasQuery ? null : searchMessage}
 
-      {showListbox ? (
-        <div id={listboxId} role="listbox" aria-label="File search results">
-          {filesSection ? (
-            <section role="group" aria-label={FILE_SEARCH_SECTION_LABELS.files}>
-              <LauncherSectionHeader
-                label={FILE_SEARCH_SECTION_LABELS.files}
-                sticky
-              />
-              <div className="flex flex-col gap-px">
-                {filesSection.items.map(({ entry, index }) => {
-                  if (entry.kind !== "suggestion") {
-                    return null;
+      {sections.length > 0 ? (
+        <div id={listboxId} role="listbox" aria-label="Search results">
+          {sections.map((section, sectionIndex) => {
+            const spaced = sectionIndex > 0 || hasRecentSectionPredecessor;
+            return (
+              <section
+                key={section.kind}
+                role="group"
+                aria-label={FILE_SEARCH_SECTION_LABELS[section.kind]}
+                className={cn(spaced && "mt-3")}
+              >
+                <LauncherSectionHeader
+                  label={FILE_SEARCH_SECTION_LABELS[section.kind]}
+                  count={
+                    section.kind === "recent" && recent.count > 0
+                      ? recent.count
+                      : undefined
                   }
-                  const suggestion = entry.suggestion;
-                  return (
-                    <FileResultRow
-                      key={`${suggestion.source}:${suggestion.path}`}
-                      id={getFileSearchEntryId(entry)}
-                      suggestion={suggestion}
-                      isActive={index === activeIndex}
-                      onActivate={() => onActivateIndex(index)}
-                      onSelect={onSuggestionSelect}
-                    />
-                  );
-                })}
-              </div>
-            </section>
-          ) : null}
-
-          {recentSection ? (
-            <section
-              role="group"
-              aria-label={FILE_SEARCH_SECTION_LABELS.recent}
-              className={cn(hasRecentSectionPredecessor && "mt-3")}
-            >
-              <LauncherSectionHeader
-                label={FILE_SEARCH_SECTION_LABELS.recent}
-                count={recent.count > 0 ? recent.count : undefined}
-                sticky
-                className={hasRecentSectionPredecessor ? "pt-2" : undefined}
-              />
-              <div className="flex flex-col gap-px">
-                {recentSection.items.map(({ entry, index }) => {
-                  if (entry.kind !== "recent") {
-                    return null;
-                  }
-                  return (
-                    <RecentResultRow
-                      key={`recent:${entry.item.source}:${entry.item.path}`}
-                      id={getFileSearchEntryId(entry)}
-                      item={entry.item}
-                      isActive={index === activeIndex}
-                      nowMs={nowMs}
-                      onActivate={() => onActivateIndex(index)}
-                      onSelect={onRecentSelect}
-                    />
-                  );
-                })}
-              </div>
-            </section>
-          ) : null}
+                  sticky
+                  className={spaced ? "pt-2" : undefined}
+                />
+                <div className="flex flex-col gap-px">
+                  {section.items.map(({ entry, index }) => {
+                    const id = getFileSearchEntryId(entry);
+                    const isActive = index >= 0 && index === activeIndex;
+                    const onActivate = () => onActivateIndex(index);
+                    if (entry.kind === "action") {
+                      return (
+                        <ActionResultRow
+                          key={id}
+                          action={entry.action}
+                          isActive={isActive}
+                          onActivate={onActivate}
+                        />
+                      );
+                    }
+                    if (entry.kind === "host-path") {
+                      return (
+                        <HostPathResultRow
+                          key={id}
+                          id={id}
+                          path={entry.path}
+                          isActive={isActive}
+                          onActivate={onActivate}
+                          onSelect={onHostPathSelect}
+                        />
+                      );
+                    }
+                    if (entry.kind === "suggestion") {
+                      return (
+                        <FileResultRow
+                          key={id}
+                          id={id}
+                          suggestion={entry.suggestion}
+                          isActive={isActive}
+                          onActivate={onActivate}
+                          onSelect={onSuggestionSelect}
+                        />
+                      );
+                    }
+                    return (
+                      <RecentResultRow
+                        key={id}
+                        id={id}
+                        item={entry.item}
+                        isActive={isActive}
+                        nowMs={nowMs}
+                        onActivate={onActivate}
+                        onSelect={onRecentSelect}
+                      />
+                    );
+                  })}
+                </div>
+              </section>
+            );
+          })}
         </div>
       ) : null}
 
-      {recent.emptyHintVisible && recentSection === undefined ? (
+      {hasQuery && searchMessage ? (
+        <div className={cn(sections.length > 0 && "mt-3")}>{searchMessage}</div>
+      ) : null}
+
+      {recent.emptyHintVisible ? (
         <section className={cn(hasRecentSectionPredecessor && "mt-3")}>
           <LauncherSectionHeader
             label={FILE_SEARCH_SECTION_LABELS.recent}

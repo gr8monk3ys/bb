@@ -1,9 +1,11 @@
+import { pluginUpdateJobsQueryKey } from "@/hooks/queries/query-keys";
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
+import type { QueryClient } from "@tanstack/react-query";
 import {
   EMPTY_PLUGIN_UPDATE_STATE,
   type PluginListItem,
@@ -14,6 +16,7 @@ import {
   resetNotificationStore,
 } from "@/lib/notifications/notification-store";
 import { UpdatePluginDialog } from "./UpdatePluginDialog";
+import { formatAbsoluteDate } from "./plugin-ui";
 import { makePluginListItem } from "@/test/fixtures/plugins";
 
 function plugin(updateState: Partial<PluginUpdateState>): PluginListItem {
@@ -31,50 +34,47 @@ function plugin(updateState: Partial<PluginUpdateState>): PluginListItem {
   });
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
+const queryClients: QueryClient[] = [];
+
+function createDialogTestHarness() {
+  const harness = createQueryClientTestHarness();
+  queryClients.push(harness.queryClient);
+  const Wrapper = harness.wrapper;
+  return {
+    ...harness,
+    wrapper: ({ children }: { children: import("react").ReactNode }) => (
+      <MemoryRouter>
+        <Wrapper>{children}</Wrapper>
+      </MemoryRouter>
+    ),
+  };
 }
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
-  resetNotificationStore();
-  vi.unstubAllGlobals();
+  try {
+    await vi.waitFor(() => {
+      expect(queryClients.every((client) => client.isMutating() === 0)).toBe(
+        true,
+      );
+    });
+  } finally {
+    for (const client of queryClients.splice(0)) client.clear();
+    resetNotificationStore();
+    sessionStorage.clear();
+    vi.unstubAllGlobals();
+  }
 });
 
 describe("UpdatePluginDialog", () => {
-  it("always shows the rollback promise for a compatible update and keeps details collapsed", () => {
-    vi.stubGlobal("fetch", vi.fn());
-    const { wrapper } = createQueryClientTestHarness();
-    render(
-      <UpdatePluginDialog
-        plugin={plugin({ availableVersion: "1.7.0" })}
-        open
-        onOpenChange={() => {}}
-      />,
-      { wrapper },
-    );
-
-    expect(screen.getByText("Update Linear to 1.7.0?")).toBeTruthy();
-    expect(screen.getByTestId("rollback-note").textContent).toContain(
-      "if 1.7.0 fails to start, bb restores 1.6.2",
-    );
-    expect(
-      screen
-        .getByRole("button", { name: /details — source/i })
-        .getAttribute("aria-expanded"),
-    ).toBe("false");
-  });
-
   it("renders the incompatible variant pre-expanded with Update disabled", () => {
     vi.stubGlobal("fetch", vi.fn());
-    const { wrapper } = createQueryClientTestHarness();
+    const { wrapper } = createDialogTestHarness();
     render(
       <UpdatePluginDialog
         plugin={plugin({
           blockedVersion: "1.9.0",
+          blockedLabel: "1.9.0",
           blockedReasons: ["needs bb >= 0.15 — you have 0.14.1"],
         })}
         open
@@ -101,23 +101,31 @@ describe("UpdatePluginDialog", () => {
 
   it("opens persisted failure details and retries an available update", async () => {
     const fetchMock = vi.fn(async () =>
-      jsonResponse({
-        applied: true,
-        from: { version: "1.6.2", display: "1.6.2" },
-        to: { version: "1.8.0", display: "1.8.0" },
-        outcome: "updated",
-      }),
+      Response.json(
+        {
+          job: {
+            id: "update-1",
+            pluginId: "linear",
+            displayName: "Linear",
+            state: "running",
+            phase: "preparing",
+          },
+        },
+        { status: 202 },
+      ),
     );
     vi.stubGlobal("fetch", fetchMock);
     const onOpenChange = vi.fn();
-    const { wrapper } = createQueryClientTestHarness();
+    const { wrapper } = createDialogTestHarness();
     const failedAt = new Date(2026, 6, 22).getTime();
     render(
       <UpdatePluginDialog
         plugin={plugin({
           availableVersion: "1.8.0",
+          availableLabel: "1.8.0",
           lastFailure: {
             version: "1.7.0",
+            label: "1.7.0",
             at: failedAt,
             detail: "factory threw during activation",
           },
@@ -129,7 +137,9 @@ describe("UpdatePluginDialog", () => {
     );
 
     expect(screen.getByRole("heading", { name: "Update failed" })).toBeTruthy();
-    expect(screen.getByText("Failed on Jul 22, 2026.")).toBeTruthy();
+    expect(
+      screen.getByText(`Failed on ${formatAbsoluteDate(failedAt)}.`),
+    ).toBeTruthy();
     expect(
       screen.getByText(
         "bb couldn’t activate 1.7.0. It restored 1.6.2 and its data.",
@@ -145,73 +155,107 @@ describe("UpdatePluginDialog", () => {
     await vi.waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 
-  it("keeps a persisted failure actionable without offering an unavailable retry", () => {
-    vi.stubGlobal("fetch", vi.fn());
-    const { wrapper } = createQueryClientTestHarness();
+  it("closes on job acceptance without waiting for the update to finish", async () => {
+    const job = {
+      id: "update-1",
+      pluginId: "linear",
+      displayName: "Linear",
+      state: "running",
+      phase: "checking",
+    };
+    const fetchMock = vi.fn(async () =>
+      Response.json({ job }, { status: 202 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const { wrapper, queryClient } = createDialogTestHarness();
+    const onOpenChange = vi.fn();
+    render(
+      <UpdatePluginDialog
+        plugin={plugin({ availableVersion: "1.7.0", availableLabel: "1.7.0" })}
+        open
+        onOpenChange={onOpenChange}
+      />,
+      { wrapper },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    await vi.waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(queryClient.getQueryData(pluginUpdateJobsQueryKey())).toEqual([job]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getNotifications()).toHaveLength(0);
+  });
+
+  it("changes the range only for the reviewed release outside it", async () => {
+    const fetchMock = vi.fn(async (_input: string, _init?: RequestInit) =>
+      Response.json(
+        {
+          job: {
+            id: "update-1",
+            pluginId: "linear",
+            displayName: "Linear",
+            state: "running",
+            phase: "preparing",
+          },
+        },
+        { status: 202 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const { wrapper } = createDialogTestHarness();
+    const onOpenChange = vi.fn();
     render(
       <UpdatePluginDialog
         plugin={plugin({
-          lastFailure: {
-            version: "1.7.0",
-            at: null,
-            detail: "factory threw during activation",
+          outcome: "current",
+          rangeUpgrade: {
+            currentRange: "^1.6.0",
+            range: "^2.0.0",
+            basis: "catalog",
+            candidate: {
+              version: "2.0.0",
+              label: "2.0.0",
+              display: "@example/linear@2.0.0",
+            },
+            breaking: true,
+            reasons: [],
           },
         })}
         open
-        onOpenChange={() => {}}
+        onOpenChange={onOpenChange}
       />,
       { wrapper },
     );
 
-    expect(screen.getByText(/Try again when a compatible update/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Retry update/ })).toBeNull();
-  });
-
-  it("renders a rolled-back outcome pointing at the canonical failure state", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        jsonResponse({
-          applied: false,
-          from: { version: "1.6.2", display: "1.6.2" },
-          to: { version: "1.7.0", display: "1.7.0" },
-          outcome: "rolled-back",
-          detail: "factory threw during activation",
-        }),
-      ),
-    );
-    const { wrapper } = createQueryClientTestHarness();
-    render(
-      <UpdatePluginDialog
-        plugin={plugin({ availableVersion: "1.7.0" })}
-        open
-        onOpenChange={() => {}}
-      />,
-      { wrapper },
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Update" }));
-
-    expect(await screen.findByText("Update failed")).toBeTruthy();
-    expect(screen.getByText("factory threw during activation")).toBeTruthy();
+    expect(screen.getByText("Update Linear to 2.0.0?")).toBeTruthy();
     expect(
-      screen.getByText(
-        "The plugin is marked “Update failed” in the installed list until an update succeeds.",
-      ),
+      screen.getByText(/so updating changes it to \^2\.0\.0/),
     ).toBeTruthy();
+    expect(
+      screen.getByText(/2\.0\.0 may include breaking changes/),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Update to 2.0.0" }));
+
+    await vi.waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      range: "^2.0.0",
+      expectedVersion: "2.0.0",
+    });
   });
 
   it("records one alert when an update request fails", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
-        jsonResponse({ error: "plugin source is unavailable" }, 502),
+        Response.json(
+          { error: "plugin source is unavailable" },
+          { status: 502 },
+        ),
       ),
     );
-    const { wrapper } = createQueryClientTestHarness();
+    const { wrapper } = createDialogTestHarness();
     render(
       <UpdatePluginDialog
-        plugin={plugin({ availableVersion: "1.7.0" })}
+        plugin={plugin({ availableVersion: "1.7.0", availableLabel: "1.7.0" })}
         open
         onOpenChange={() => {}}
       />,
@@ -226,24 +270,20 @@ describe("UpdatePluginDialog", () => {
     const notification = getNotifications()[0];
     expect(notification?.title).toBe("Plugin update failed");
 
-    render(<MemoryRouter>{notification?.description}</MemoryRouter>);
-    expect(
-      screen.getByRole("link", { name: "Linear" }).getAttribute("href"),
-    ).toBe("/settings/plugins/linear?view=installed");
-    expect(
-      screen.getByRole("link", { name: "Linear" }).parentElement?.textContent,
-    ).toBe("Linear — plugin source is unavailable");
+    expect(notification?.description).toBe(
+      "Linear — plugin source is unavailable",
+    );
   });
 
   it("treats a malformed 2xx update response as an error, never success", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => jsonResponse({ status: "ok" })),
+      vi.fn(async () => Response.json({ status: "ok" })),
     );
-    const { wrapper } = createQueryClientTestHarness();
+    const { wrapper } = createDialogTestHarness();
     render(
       <UpdatePluginDialog
-        plugin={plugin({ availableVersion: "1.7.0" })}
+        plugin={plugin({ availableVersion: "1.7.0", availableLabel: "1.7.0" })}
         open
         onOpenChange={() => {}}
       />,
@@ -251,6 +291,11 @@ describe("UpdatePluginDialog", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Update" }));
+
+    await vi.waitFor(() => {
+      expect(getNotifications()).toHaveLength(1);
+    });
+    expect(getNotifications()[0]?.title).toBe("Plugin update failed");
 
     await vi.waitFor(() => {
       expect(

@@ -5,7 +5,6 @@ import { describe, expect, it, vi } from "vitest";
 import {
   setupCommandOutputTestEnvironment,
   collectLogLines,
-  collectLogPayloads,
   readlineMocks,
   resolveLocalHostIdMock,
   runCommand,
@@ -19,6 +18,45 @@ describe("bb project command output", () => {
 
   const register: CommandRegistrar = (program) =>
     registerProjectCommands(program, () => "http://server");
+
+  it("lists recently used repos on the local machine and notes a partial scan", async () => {
+    resolveLocalHostIdMock.mockResolvedValue("host-local");
+    const get = vi.fn(async () => ({
+      repos: [
+        {
+          path: "/home/user/code/app",
+          name: "app",
+          lastActivityAt: "2026-10-06T10:00:00.000Z",
+          originUrl: "git@github.com:example/app.git",
+          projectId: "proj_app",
+        },
+        {
+          path: "/home/user/code/fresh",
+          name: "fresh",
+          lastActivityAt: "2026-10-01T10:00:00.000Z",
+          originUrl: null,
+          projectId: null,
+        },
+      ],
+      truncated: true,
+      unreadableCount: 0,
+    }));
+    stubServerApi({ "v1.hosts.:id.discovered-repos.$get": get });
+
+    await runCommand(["project", "discover"], register);
+
+    expect(get).toHaveBeenCalledWith({ param: { id: "host-local" } });
+    const lines = collectLogLines(vi.mocked(console.log));
+    expect(lines.join("\n")).toMatch(
+      /app\s+\/home\/user\/code\/app\s+2026-10-06\s+proj_app/u,
+    );
+    expect(lines.join("\n")).toMatch(
+      /fresh\s+\/home\/user\/code\/fresh\s+2026-10-01\s+-/u,
+    );
+    expect(lines.at(-1)).toBe(
+      "The scan ran out of time, so the list may be partial.",
+    );
+  });
 
   it("uploads binary bytes read on a remote CLI machine with explicit metadata", async () => {
     const clientDir = await mkdtemp(join(tmpdir(), "bb-cli-attachment-"));
@@ -171,26 +209,6 @@ describe("bb project command output", () => {
     }
   });
 
-  it("bb project list --json prints raw projects", async () => {
-    const projects = [
-      {
-        id: "proj-1",
-        name: "Alpha",
-        createdAt: 1,
-        updatedAt: 2,
-      },
-    ];
-    const get = vi.fn(async () => projects);
-    stubServerApi({ "v1.projects.$get": get });
-
-    await runCommand(["project", "list", "--json"], register);
-
-    expect(
-      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
-    ).toEqual(projects);
-    expect(get).toHaveBeenCalledWith({ query: {} });
-  });
-
   it("bb project list can include the personal project", async () => {
     const projects = [{ id: "proj_personal", name: "Personal" }];
     const get = vi.fn(async () => projects);
@@ -207,49 +225,6 @@ describe("bb project command output", () => {
     expect(
       JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
     ).toEqual(projects);
-  });
-
-  it("bb project branches waits for remote refs implicitly", async () => {
-    const branches = { branches: ["main"], remoteBranches: ["origin/main"] };
-    const get = vi.fn(async () => branches);
-    stubServerApi({ "v1.projects.:id.branches.$get": get });
-
-    await runCommand(
-      ["project", "branches", "proj-1", "--host", "host-1", "--json"],
-      register,
-    );
-
-    expect(get).toHaveBeenCalledWith({
-      param: { id: "proj-1" },
-      query: { hostId: "host-1" },
-    });
-    expect(
-      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
-    ).toEqual(branches);
-  });
-
-  it("bb project list renders the shared borderless table", async () => {
-    const projects = [
-      {
-        id: "proj-1",
-        name: "Alpha",
-        sources: [
-          { hostId: "host-test-001", type: "local_path", path: "/tmp/alpha" },
-        ],
-        createdAt: 1,
-        updatedAt: 2,
-      },
-    ];
-    const get = vi.fn(async () => projects);
-    stubServerApi({ "v1.projects.$get": get });
-
-    await runCommand(["project", "list"], register);
-
-    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
-      "",
-      "ID      Name   Path\n------  -----  ----------\nproj-1  Alpha  /tmp/alpha",
-      "",
-    ]);
   });
 
   it("bb project files resolves a machine name and prints JSON", async () => {

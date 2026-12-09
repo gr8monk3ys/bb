@@ -1,4 +1,8 @@
-import { execFile } from "node:child_process";
+import {
+  execHostFile,
+  hostToolchain,
+  omitNpmScriptPolicyEnv,
+} from "@bb/process-utils";
 import { createHash } from "node:crypto";
 import {
   chmod,
@@ -6,6 +10,7 @@ import {
   cp,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rename,
   rm,
@@ -14,12 +19,9 @@ import {
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@bb/host-daemon-contract";
-import { resolveBundledNpmCli } from "@bb/plugin-build";
-import { omitNpmScriptPolicyEnv } from "@bb/process-utils";
 
-const execFileAsync = promisify(execFile);
+const execFileAsync = execHostFile;
 const HOST_DEPENDENCIES = [
   "@parcel/watcher",
   "fs-native-extensions",
@@ -30,6 +32,7 @@ const HOST_DEPENDENCIES = [
 ] as const;
 const HOST_DAEMON_FILES = [
   "bb",
+  "bb.cmd",
   "bb-parcel-watcher-child.mjs",
   "bb-plugin-host-worker.mjs",
   "bb-provider-bridge-worker.mjs",
@@ -71,7 +74,7 @@ export async function defaultCommandRunner(
   args: readonly string[],
   cwd: string,
 ): Promise<string> {
-  const npmCliPath = command === "npm" ? resolveBundledNpmCli() : null;
+  const npmCliPath = command === "npm" ? hostToolchain.bundledNpmCli() : null;
   const result = await execFileAsync(
     npmCliPath === null ? command : process.execPath,
     npmCliPath === null ? [...args] : [npmCliPath, ...args],
@@ -172,7 +175,7 @@ function hostPackageJson(packageJson: BbAppPackageJson): object {
     version: packageJson.version,
     description: "bb enrolled host runtime",
     type: "module",
-    os: packageJson.os,
+    os: [...new Set([...packageJson.os, "win32"])],
     bin: {
       bb: "dist/bb.js",
       "bb-app": "dist/bb-app.js",
@@ -182,6 +185,15 @@ function hostPackageJson(packageJson: BbAppPackageJson): object {
     engines: packageJson.engines,
     dependencies,
   };
+}
+
+async function makeDirectoriesOwnerWritable(directory: string): Promise<void> {
+  await chmod(directory, (await stat(directory)).mode | 0o700);
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      await makeDirectoriesOwnerWritable(join(directory, entry.name));
+    }
+  }
 }
 
 async function materializePackagedHostPackage(
@@ -214,15 +226,18 @@ async function materializePackagedHostPackage(
     join(hostDaemonTarget, "bb-chunks"),
     { recursive: true },
   );
+  await makeDirectoriesOwnerWritable(join(hostDaemonTarget, "bb-chunks"));
   try {
     await copyFile(
       join(packageRoot, "README.md"),
       join(hostPackageRoot, "README.md"),
     );
   } catch (error) {
-    if (
-      !(error instanceof Error && "code" in error && error.code === "ENOENT")
-    ) {
+    if (!(
+      error instanceof Error &&
+      "code" in error &&
+      error.code === "ENOENT"
+    )) {
       throw error;
     }
   }
@@ -262,7 +277,7 @@ export function createBbAppArtifactService(
       const repoRoot = resolve(packageRoot, "../..");
       await commandRunner(
         "pnpm",
-        ["exec", "turbo", "run", "build:host", "--filter=bb-app"],
+        ["exec", "turbo", "run", "build:host", "--filter=bb-app", "--only"],
         repoRoot,
       );
       hostPackageRoot = join(packageRoot, "host-package");

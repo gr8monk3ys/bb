@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import {
   mkdir,
-  mkdtemp,
   readdir,
   readFile,
   rm,
@@ -9,9 +8,9 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { makeTempDir } from "@bb/test-helpers";
+import { describe, expect, it } from "vitest";
 import {
   archiveExistingServerData,
   discardImportBackups,
@@ -34,22 +33,6 @@ import {
   SERVER_OWNED_FIXTURE_PATHS,
   writeFixtureFile,
 } from "./data-dir-fixtures.js";
-
-const tempDirs: string[] = [];
-
-async function makeTempDir(): Promise<string> {
-  const tempDir = await mkdtemp(path.join(os.tmpdir(), "bb-server-import-"));
-  tempDirs.push(tempDir);
-  return tempDir;
-}
-
-afterEach(async () => {
-  await Promise.all(
-    tempDirs
-      .splice(0)
-      .map((tempDir) => rm(tempDir, { force: true, recursive: true })),
-  );
-});
 
 async function writeDataFile(
   dataDir: string,
@@ -281,9 +264,11 @@ describe("installImportedServerFiles and removeImportedServerFiles", () => {
       sharedSkillRoots: SOURCE_CONFIG.sharedSkillRoots,
       serverUrl: "http://127.0.0.1:39886",
     });
-    expect((await stat(path.join(dataDir, "config.json"))).mode & 0o777).toBe(
-      0o600,
-    );
+    if (process.platform !== "win32") {
+      expect((await stat(path.join(dataDir, "config.json"))).mode & 0o777).toBe(
+        0o600,
+      );
+    }
     expect(await readJson(dataDir, "env.json")).toEqual({
       env: { SHARED: "from-source", SOURCE_ONLY: "1", TARGET_ONLY: "1" },
     });

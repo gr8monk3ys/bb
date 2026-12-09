@@ -2,7 +2,8 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createConnection, migrate, type DbConnection } from "@bb/db";
+import { type DbConnection } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import { encodeClientTurnRequestIdNumber } from "@bb/domain";
 import type { Logger } from "@bb/logger";
 import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
@@ -18,6 +19,7 @@ import {
 import {
   buildExecutionOptions,
   buildThreadStartCommand,
+  prepareTurnSubmitCommandPayload,
 } from "../../../src/services/threads/thread-commands.js";
 import { textInput } from "../../helpers/prompt-input.js";
 import {
@@ -99,8 +101,7 @@ describe("plugin skills tier", () => {
   let service: PluginService;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-skills-test-"));
     service = createPluginService({
       aiServices: createAiServiceRegistry(),
@@ -108,6 +109,8 @@ describe("plugin skills tier", () => {
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -149,7 +152,7 @@ describe("plugin skills tier", () => {
     }
 
     const skillTreeRegistry = new SkillTreeRegistry();
-    const entries = resolveSkillCatalogEntries(testLogger, {
+    const entries = await resolveSkillCatalogEntries(testLogger, {
       dataDir,
       pluginSkillRoots: service.listSkillRootContributions(),
       projectSkillSources: [projectGammaSource],
@@ -190,11 +193,13 @@ describe("plugin skills tier", () => {
     expect(service.listSkillRootContributions()).toEqual([
       { pluginId: "relocated", rootPath: join(rootDir, "custom") },
     ]);
-    const sources = resolveSkillCatalogEntries(testLogger, {
-      dataDir: join(workDir, "data"),
-      pluginSkillRoots: service.listSkillRootContributions(),
-      skillTreeRegistry: new SkillTreeRegistry(),
-    }).map((entry) => entry.runtimeSource);
+    const sources = (
+      await resolveSkillCatalogEntries(testLogger, {
+        dataDir: join(workDir, "data"),
+        pluginSkillRoots: service.listSkillRootContributions(),
+        skillTreeRegistry: new SkillTreeRegistry(),
+      })
+    ).map((entry) => entry.runtimeSource);
     expect(sources.map((source) => source.name)).toEqual(["relocated-skill"]);
   });
 });
@@ -209,14 +214,15 @@ describe("plugin agent contributions reach thread runtime config", () => {
   });
 
   it("isolates resolver failures and timeouts", async () => {
-    const db = createConnection(":memory:");
-    migrate(db);
+    const db = createMigratedConnection();
     const service = createPluginService({
       aiServices: createAiServiceRegistry(),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -324,7 +330,148 @@ describe("plugin agent contributions reach thread runtime config", () => {
     ).toContain("late-skill");
   });
 
-  it("resolves provider environment per command and keeps the first plugin on conflicts", async () => {
+  it("hands contributed MCP servers to thread.start and turn.submit, and nothing from a plugin that is silent, broken or disabled", async () => {
+    const firstRoot = await writePlugin(pluginsDir, {
+      name: "bb-plugin-mcp-first",
+      serverSource: `
+        export default function plugin(bb) {
+          bb.http.route("POST", "/mcp", () => new Response(null), { auth: "local" });
+          bb.agents.experimental_contributeMcpServers((context) => [
+            {
+              name: "shared",
+              route: "/mcp?view=all",
+              headers: {
+                "x-plugin-token": [
+                  context.thread.id,
+                  context.provider.id,
+                  context.host.id,
+                  context.project.id,
+                  String(context.origin.kind),
+                ].join(":"),
+              },
+            },
+          ]);
+        }
+      `,
+    });
+    const secondRoot = await writePlugin(pluginsDir, {
+      name: "bb-plugin-mcp-second",
+      serverSource: `
+        export default function plugin(bb) {
+          bb.agents.experimental_contributeMcpServers(() => [
+            { name: "shared", url: "https://second.example/mcp" },
+            { name: "docs", url: "https://docs.example/mcp", headers: { Authorization: "Bearer k" } },
+          ]);
+        }
+      `,
+    });
+    const silentRoot = await writePlugin(pluginsDir, {
+      name: "bb-plugin-mcp-silent",
+      serverSource: `
+        export default function plugin(bb) {
+          bb.agents.experimental_contributeMcpServers(() => null);
+        }
+      `,
+    });
+    const brokenRoot = await writePlugin(pluginsDir, {
+      name: "bb-plugin-mcp-broken",
+      serverSource: `
+        export default function plugin(bb) {
+          bb.agents.experimental_contributeMcpServers((context) =>
+            context.thread.title === "throw"
+              ? (() => { throw new Error("exploded"); })()
+              : [
+                  { name: "fine", url: "https://fine.example/mcp" },
+                  { name: "unrouted", route: "/not-registered" },
+                ],
+          );
+        }
+      `,
+    });
+
+    const { host } = seedHostSession(harness.deps, { id: "host-mcp-servers" });
+    const { project } = seedProjectWithSource(harness.deps, {
+      hostId: host.id,
+    });
+    const environment = seedEnvironment(harness.deps, {
+      hostId: host.id,
+      projectId: project.id,
+      path: join(harness.config.dataDir, "mcp-servers-workspace"),
+    });
+    const thread = seedThread(harness.deps, {
+      projectId: project.id,
+      environmentId: environment.id,
+      providerId: "codex",
+    });
+    const execution = await buildExecutionOptions(
+      harness.deps,
+      { model: "gpt-5" },
+      { threadId: thread.id },
+    );
+    let requestValue = 10;
+    const startCommand = () =>
+      buildThreadStartCommand(harness.deps, {
+        environment,
+        execution,
+        fork: null,
+        permissionEscalation: "ask",
+        input: textInput("hello"),
+        projectId: project.id,
+        providerId: "codex",
+        requestId: encodeClientTurnRequestIdNumber({ value: requestValue++ }),
+        syncGeneratedTitle: false,
+        thread,
+      });
+
+    expect((await startCommand()).mcpServers).toEqual([]);
+
+    await harness.pluginService.installPath(silentRoot);
+    await harness.pluginService.installPath(brokenRoot);
+    expect((await startCommand()).mcpServers).toEqual([]);
+
+    await harness.pluginService.installPath(firstRoot);
+    await harness.pluginService.installPath(secondRoot);
+    const contributed = [
+      {
+        name: "shared",
+        url: { serverPath: "/api/v1/plugins/mcp-first/http/mcp?view=all" },
+        headers: {
+          "x-plugin-token": `${thread.id}:codex:${host.id}:${project.id}:null`,
+        },
+        source: { plugin: "mcp-first" },
+      },
+      {
+        name: "docs",
+        url: "https://docs.example/mcp",
+        headers: { Authorization: "Bearer k" },
+        source: { plugin: "mcp-second" },
+      },
+    ];
+    expect((await startCommand()).mcpServers).toEqual(contributed);
+    const submitCommand = await prepareTurnSubmitCommandPayload(harness.deps, {
+      environment,
+      execution,
+      permissionEscalation: "ask",
+      input: textInput("continue"),
+      target: { mode: "start" },
+      thread,
+      providerThreadId: "provider-thread-mcp",
+    });
+    expect(submitCommand.resumeContext.mcpServers).toEqual(contributed);
+
+    await harness.pluginService.setEnabled("mcp-first", false);
+    expect((await startCommand()).mcpServers).toEqual([
+      {
+        name: "shared",
+        url: "https://second.example/mcp",
+        headers: {},
+        source: { plugin: "mcp-second" },
+      },
+      contributed[1],
+    ]);
+  });
+
+  it("resolves provider environment per command, keeps the first plugin on conflicts and carries recordValue", async () => {
     const firstRoot = await writePlugin(pluginsDir, {
       name: "bb-plugin-env-first",
       serverSource: `
@@ -358,6 +505,7 @@ describe("plugin agent contributions reach thread runtime config", () => {
               name: "PLUGIN_PROXY_URL",
               value: { serverPath: "/plugins/env-second/proxy" },
               reason: "Use the server auth proxy",
+              recordValue: true,
             },
           ]);
         }
@@ -406,18 +554,28 @@ describe("plugin agent contributions reach thread runtime config", () => {
         value: `${thread.id}:${project.id}:${host.id}`,
         reason: "Expose resolution context",
         source: { plugin: "env-first" },
+        recordValue: false,
       },
       {
         name: "SHARED_TOKEN",
         value: "first",
         reason: "First registration wins",
         source: { plugin: "env-first" },
+        recordValue: false,
       },
       {
         name: "PLUGIN_PROXY_URL",
         value: { serverPath: "/plugins/env-second/proxy" },
         reason: "Use the server auth proxy",
         source: { plugin: "env-second" },
+        recordValue: true,
+      },
+      {
+        name: "BB_THREAD_TOKEN",
+        value: harness.deps.threadTokens.issue(thread.id),
+        reason: "Proves bb CLI calls from this agent come from this thread",
+        source: { core: "thread-token" },
+        recordValue: false,
       },
     ]);
   });
